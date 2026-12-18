@@ -318,7 +318,7 @@ void handleTouch() {
   if (n < 1) return;
   int16_t tx = x[0];
   int16_t ty = y[0];
-  // map raw to screen if needed; CST9217 on this panel reports in screen coords
+  // clamp to screen
   if (tx < 0) tx = 0; if (tx >= SW) tx = SW-1;
   if (ty < 0) ty = 0; if (ty >= SH) ty = SH-1;
 
@@ -388,9 +388,16 @@ void setup() {
   }
 
   // Touch
+  pinMode(TP_RESET, OUTPUT);
+  digitalWrite(TP_RESET, LOW);
+  delay(30);
+  digitalWrite(TP_RESET, HIGH);
+  delay(50);
   touch.setPins(TP_RESET, TP_INT);
   touchReady = touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (touchReady) {
+    touch.setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
+    touch.setMirrorXY(true, true); // match Waveshare panel orientation
     pinMode(TP_INT, INPUT_PULLUP);
     attachInterrupt(digitalPinToInterrupt(TP_INT), onTouchInterrupt, FALLING);
   } else {
