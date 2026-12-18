@@ -105,15 +105,15 @@ void checkForUpdate() {
 // ---------- Hologram ----------
 uint16_t holoColor(float k, float bright) {   // k: 0 = outer edge, 1 = core
   float r, g, b;
-  if (k < 0.5f) {             // deep blue -> bright blue
+  if (k < 0.5f) {             // deep purple -> bright purple
     float t = k / 0.5f;
-    r = 0;
-    g = 20  * (1 - t) + 90 * t;
-    b = 140 * (1 - t) + 255 * t;
-  } else {                    // bright blue -> pale blue core
+    r = 40  * (1 - t) + 150 * t;
+    g = 0   * (1 - t) + 40  * t;
+    b = 90  * (1 - t) + 255 * t;
+  } else {                    // bright purple -> pale violet core
     float t = (k - 0.5f) / 0.5f;
-    r = 0   * (1 - t) + 170 * t;
-    g = 90  * (1 - t) + 220 * t;
+    r = 150 * (1 - t) + 230 * t;
+    g = 40  * (1 - t) + 190 * t;
     b = 255;
   }
   float s = bright * (0.25f + 0.75f * k);
@@ -147,7 +147,7 @@ void drawHologramFrame() {
     int   mr = (sinf(a) > 0) ? 7 : 4;
     float px = ox + vx * mx + ux * my;
     float py = oy + vy * mx + uy * my;
-    gfx->fillCircle(px, py, mr, gfx->color565(120, 180, 255));
+    gfx->fillCircle(px, py, mr, gfx->color565(210, 140, 255));
     prevMX[i] = px; prevMY[i] = py; prevMR[i] = mr;
   }
   firstFrame = false;
