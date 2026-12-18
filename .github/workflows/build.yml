@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "holowatch/**"
+      - "config/**"
       - ".github/workflows/build.yml"
   workflow_dispatch:
 
@@ -21,6 +22,7 @@ jobs:
         run: |
           git clone https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75 ws
           git -C ws checkout 54816190c194c3a9cf612f85063899c89b18a776
+          cp config/lv_conf.h ws/examples/arduino/libraries/lv_conf.h
 
       - uses: arduino/setup-arduino-cli@v2
 

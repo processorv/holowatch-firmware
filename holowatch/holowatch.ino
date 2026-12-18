@@ -1,17 +1,15 @@
-// HoloWatch firmware - Waveshare ESP32-S3-Touch-AMOLED-1.75
+// HoloWatch firmware - Waveshare ESP32-S3-Touch-AMOLED-1.75  (LVGL interface)
 //
-// Pages (swipe left / right):
-//   0 Clock      - time + date (NTP over Wi-Fi), now-playing ticker
-//   1 Now Playing- song title / artist / album art / progress / controls (iPhone via Apple Media Service)
-//   2 Hologram   - 4-way glowing orbs for the pyramid (tap to switch point-down / point-up layout)
-//   3 Settings   - status, brightness (tap), version
-// Now Playing gestures: tap left = previous, middle = play/pause, right = next,
-//                       swipe up = volume up, swipe down = volume down.
+// Swipe left / right between:
+//   Clock      - big time, date, battery, Bluetooth / Wi-Fi, now-playing pill
+//   Music      - album art, song, artist, progress ring, play / skip / volume
+//   Hologram   - glowing 4-way orbs for the pyramid (tap to switch point-up / point-down)
+//   Settings   - brightness slider, status, version, forget Wi-Fi
 //
-// Album art: the iPhone does not send artwork over Bluetooth, so the watch looks the
-// song up on the iTunes Search API over Wi-Fi and downloads the cover.
-//
-// Wi-Fi setup: hotspot "HoloWatch-Setup", password shown on the watch screen.
+// Song info comes from the iPhone over Bluetooth (Apple Media Service).
+// Album art: iPhones don't send covers to accessories, so the watch looks the song up
+// on the iTunes Search API over Wi-Fi and downloads the cover.
+// Wi-Fi setup: hotspot "HoloWatch-Setup", password shown in Settings.
 // Updates: checks this repo's newest GitHub Release every minute and installs it.
 // PWR button: short press = screen on/off, hold 4s = power off.
 
@@ -23,8 +21,10 @@
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
 #include <time.h>
+#include <esp_timer.h>
 #include <NimBLEDevice.h>
 #include <JPEGDEC.h>
+#include <lvgl.h>
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
 #include "pin_config.h"   // defines XPOWERS_CHIP_AXP2101, so it must come before XPowersLib
@@ -35,37 +35,22 @@
 #define REPO "processorv/holowatch-firmware"
 const char *VERSION_URL  = "https://github.com/" REPO "/releases/latest/download/version.txt";
 const char *FIRMWARE_URL = "https://github.com/" REPO "/releases/latest/download/firmware.bin";
-const uint32_t CHECK_EVERY_MS = 60UL * 1000UL;   // check for updates every minute
+const uint32_t CHECK_EVERY_MS = 60UL * 1000UL;
 const char *TIMEZONE = "CST6CDT,M3.2.0,M11.1.0";   // US Central
 
-// Touch is mirrored on both axes by the driver (setMirrorXY) to match this panel.
-// If touches still land mirrored, flip these and push an update.
-const bool TOUCH_FLIP_X = false;
-const bool TOUCH_FLIP_Y = false;
-
-// ================= Colors (RGB565) =================
-#define C_BLACK   0x0000
-#define C_WHITE   0xFFFF
-#define C_BLUE    0x2B7F   // bright blue
-#define C_CYAN    0x5EFF   // pale blue
-#define C_DIM     0x4208   // dark gray
-#define C_GRAY    0x8C51
-#define C_GREEN   0x47E8
-
-// ================= Display =================
-const int W = 466, H = 466, CX = 233, CY = 233;
+// ================= Display / touch / power =================
+const int W = 466, H = 466;
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
 Arduino_CO5300 *panel = new Arduino_CO5300(
   bus, LCD_RESET, 0 /* rotation */, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
-Arduino_Canvas *gfx = nullptr;   // full-screen framebuffer in PSRAM (no flicker)
 
-// ================= Touch / power =================
 TouchDrvCST92xx touch;
 bool touchOk = false;
 XPowersPMU PMU;
 bool pmuReady = false;
 bool displayOn = true;
+int brightness = 220;
 
 // ================= Shared state =================
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
@@ -73,10 +58,10 @@ portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 char trackTitle[96]  = "";
 char trackArtist[96] = "";
 char trackAlbum[96]  = "";
-float trackDuration = 0;        // seconds
-int   playState = 0;            // 0 paused, 1 playing
+float trackDuration = 0;
+int   playState = 0;
 float playRate = 0;
-float playElapsed = 0;          // seconds at playInfoAt
+float playElapsed = 0;
 uint32_t playInfoAt = 0;
 float phoneVolume = -1;
 volatile bool trackChanged = false;
@@ -89,14 +74,12 @@ uint16_t peerHandle = 0;
 NimBLEServer *bleServer = nullptr;
 NimBLERemoteCharacteristic *amsRemote = nullptr;
 
-// album art: 200 x 200 RGB565 in PSRAM
 const int ART = 200;
 uint16_t *artBuf = nullptr;
 volatile bool artReady = false;
 volatile bool artWanted = false;
 char artQuery[200] = "";
 
-// Wi-Fi / updates
 WiFiManager wm;
 char apPass[12];
 volatile bool wifiReady = false;
@@ -105,42 +88,14 @@ volatile int updCur = 0, updTotal = 0;
 char updText[32] = "";
 char wifiNote[48] = "";
 
-// UI
-int page = 0;
-const int PAGES = 4;
-int brightness = 255;
-bool holoPointUp = false;
-uint32_t toastUntil = 0;
-char toast[32] = "";
-
-// ================= Helpers =================
 void safeCopy(char *dst, size_t n, const uint8_t *src, size_t len) {
-  // keep printable ASCII only (built-in font)
   size_t j = 0;
   for (size_t i = 0; i < len && j < n - 1; i++) {
     uint8_t c = src[i];
     if (c >= 32 && c < 127) dst[j++] = c;
-    else if (c >= 0xC0) dst[j++] = '?';   // start of a multi-byte character
+    else if (c >= 0xC0) dst[j++] = '?';
   }
   dst[j] = 0;
-}
-
-void showToast(const char *s) {
-  strncpy(toast, s, sizeof(toast) - 1);
-  toastUntil = millis() + 1200;
-}
-
-void textCentered(const char *s, int y, uint8_t size, uint16_t color, int xo, int maxChars = 0) {
-  char buf[64];
-  strncpy(buf, s, sizeof(buf) - 1); buf[sizeof(buf) - 1] = 0;
-  if (maxChars > 0 && (int)strlen(buf) > maxChars) {
-    buf[maxChars - 2] = '.'; buf[maxChars - 1] = '.'; buf[maxChars] = 0;
-  }
-  int w = strlen(buf) * 6 * size;
-  gfx->setTextSize(size);
-  gfx->setTextColor(color);
-  gfx->setCursor(xo + (W - w) / 2, y);
-  gfx->print(buf);
 }
 
 float currentElapsed() {
@@ -409,241 +364,577 @@ void netTask(void *) {
   }
 }
 
-// ================= Pages =================
-void drawPageDots() {
-  for (int i = 0; i < PAGES; i++) {
-    int x = CX - (PAGES - 1) * 9 + i * 18;
-    if (i == page) gfx->fillCircle(x, 440, 5, C_CYAN);
-    else gfx->fillCircle(x, 440, 3, C_DIM);
-  }
+// ================= LVGL display + touch drivers =================
+static lv_disp_draw_buf_t drawBuf;
+const int BUF_LINES = 40;
+
+void lvRounder(lv_disp_drv_t *d, lv_area_t *a) {   // panel needs even-aligned windows
+  if (a->x1 % 2) a->x1--;
+  if (a->y1 % 2) a->y1--;
+  if (!(a->x2 % 2)) a->x2++;
+  if (!(a->y2 % 2)) a->y2++;
 }
 
-void drawClock(int xo) {
-  struct tm t;
-  char hm[8] = "--:--", date[32] = "", ap[3] = "";
-  if (getLocalTime(&t, 0)) {
-    int h = t.tm_hour % 12; if (h == 0) h = 12;
-    sprintf(hm, "%d:%02d", h, t.tm_min);
-    strcpy(ap, t.tm_hour < 12 ? "AM" : "PM");
-    strftime(date, sizeof(date), "%a %b %d", &t);
-  }
-  textCentered(hm, 150, 9, C_WHITE, xo);
-  textCentered(ap, 235, 3, C_BLUE, xo);
-  textCentered(date, 280, 3, C_GRAY, xo);
-
-  // status icons
-  gfx->fillCircle(xo + CX - 30, 75, 6, bleConnected ? C_BLUE : C_DIM);
-  gfx->fillCircle(xo + CX + 30, 75, 6, wifiReady ? C_GREEN : C_DIM);
-  textCentered("BT        WiFi", 90, 1, C_GRAY, xo);
-
-  if (trackTitle[0]) {
-    textCentered(playState ? "Now playing" : "Paused", 345, 2, C_BLUE, xo);
-    textCentered(trackTitle, 372, 2, C_WHITE, xo, 26);
-  } else if (wifiNote[0]) {
-    textCentered("Wi-Fi setup:", 345, 2, C_BLUE, xo);
-    textCentered(wifiNote, 372, 2, C_WHITE, xo, 30);
-  }
+void lvFlush(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
+  uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
+  panel->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)&c->full, w, h);
+  lv_disp_flush_ready(d);
 }
 
-void drawNowPlaying(int xo) {
-  int ax = xo + CX - ART / 2, ay = 55;
-  if (artReady) {
-    gfx->draw16bitRGBBitmap(ax, ay, artBuf, ART, ART);
+void lvTouch(lv_indev_drv_t *d, lv_indev_data_t *data) {
+  int16_t x[1], y[1];
+  if (touchOk && displayOn && touch.getPoint(x, y, 1)) {
+    data->state = LV_INDEV_STATE_PR;
+    data->point.x = x[0];
+    data->point.y = y[0];
   } else {
-    gfx->drawRoundRect(ax, ay, ART, ART, 16, C_DIM);
-    gfx->fillCircle(ax + 115, ay + 125, 22, C_BLUE);      // simple music note
-    gfx->fillRect(ax + 131, ay + 55, 6, 72, C_BLUE);
-    gfx->fillRect(ax + 131, ay + 55, 34, 10, C_BLUE);
-  }
-
-  if (!bleConnected) {
-    textCentered("Not connected", 280, 2, C_WHITE, xo);
-    textCentered("iPhone: Settings > Bluetooth", 310, 1, C_GRAY, xo);
-    textCentered("tap HoloWatch to pair", 325, 1, C_GRAY, xo);
-  } else if (!amsReady) {
-    textCentered("Connecting to music...", 290, 2, C_GRAY, xo);
-  } else {
-    textCentered(trackTitle[0] ? trackTitle : "Nothing playing", 270, 2, C_WHITE, xo, 30);
-    textCentered(trackArtist, 298, 2, C_GRAY, xo, 30);
-
-    // progress bar
-    float el = currentElapsed();
-    int bx = xo + 108, bw = 250, by = 330;
-    gfx->fillRoundRect(bx, by, bw, 6, 3, C_DIM);
-    if (trackDuration > 0) gfx->fillRoundRect(bx, by, (int)(bw * el / trackDuration), 6, 3, C_BLUE);
-    char a[12], b[12];
-    fmtTime(el, a); fmtTime(trackDuration, b);
-    gfx->setTextSize(1); gfx->setTextColor(C_GRAY);
-    gfx->setCursor(bx, by + 12); gfx->print(a);
-    gfx->setCursor(bx + bw - strlen(b) * 6, by + 12); gfx->print(b);
-  }
-
-  // controls: prev | play/pause | next
-  int y = 385;
-  uint16_t c = amsReady ? C_WHITE : C_DIM;
-  int px = xo + CX - 95;   // previous
-  gfx->fillTriangle(px + 10, y - 14, px + 10, y + 14, px - 10, y, c);
-  gfx->fillRect(px - 14, y - 14, 4, 28, c);
-  int nx = xo + CX + 95;   // next
-  gfx->fillTriangle(nx - 10, y - 14, nx - 10, y + 14, nx + 10, y, c);
-  gfx->fillRect(nx + 10, y - 14, 4, 28, c);
-  gfx->fillCircle(xo + CX, y, 30, amsReady ? C_BLUE : C_DIM);
-  if (playState) {
-    gfx->fillRect(xo + CX - 10, y - 12, 7, 24, C_WHITE);
-    gfx->fillRect(xo + CX + 3, y - 12, 7, 24, C_WHITE);
-  } else {
-    gfx->fillTriangle(xo + CX - 8, y - 13, xo + CX - 8, y + 13, xo + CX + 13, y, C_WHITE);
+    data->state = LV_INDEV_STATE_REL;
   }
 }
 
-uint16_t holoColor(float k, float bright) {   // k: 0 = outer edge, 1 = core
-  float r, g, b;
-  if (k < 0.5f) { float t = k / 0.5f; r = 0; g = 20 * (1 - t) + 90 * t; b = 140 * (1 - t) + 255 * t; }
-  else { float t = (k - 0.5f) / 0.5f; r = 170 * t; g = 90 * (1 - t) + 220 * t; b = 255; }
-  float s = bright * (0.25f + 0.75f * k);
-  return gfx->color565((uint8_t)fminf(255.0f, r * s), (uint8_t)fminf(255.0f, g * s), (uint8_t)fminf(255.0f, b * s));
+void lvTick(void *) { lv_tick_inc(2); }
+
+LV_FONT_DECLARE(font_clock);
+
+// ================= Theme =================
+#define COL_BG      lv_color_hex(0x000000)
+#define COL_NAVY    lv_color_hex(0x04122E)
+#define COL_BLUE    lv_color_hex(0x2B7FFF)
+#define COL_ICE     lv_color_hex(0xA9D4FF)
+#define COL_TEXT    lv_color_hex(0xFFFFFF)
+#define COL_MUTED   lv_color_hex(0x7D8BA6)
+#define COL_CARD    lv_color_hex(0x0E1830)
+#define COL_OFF     lv_color_hex(0x2A3550)
+#define COL_GREEN   lv_color_hex(0x3DDC84)
+
+lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, lv_color_t color, const char *txt) {
+  lv_obj_t *l = lv_label_create(parent);
+  lv_obj_set_style_text_font(l, font, 0);
+  lv_obj_set_style_text_color(l, color, 0);
+  lv_label_set_text(l, txt);
+  return l;
 }
 
-void drawHologram(int xo) {
-  int orbDist = holoPointUp ? 160 : 110;
-  int orbR = holoPointUp ? 34 : 40;
-  float t = millis() / 1000.0f;
-  float pulse = 0.75f + 0.25f * sinf(t * 2.0f);
-  float a = t * 1.6f;
+void setText(lv_obj_t *l, const char *txt) {
+  if (strcmp(lv_label_get_text(l), txt) != 0) lv_label_set_text(l, txt);
+}
+
+lv_obj_t *circle(lv_obj_t *parent, int d, lv_color_t col, lv_opa_t opa) {
+  lv_obj_t *o = lv_obj_create(parent);
+  lv_obj_remove_style_all(o);
+  lv_obj_set_size(o, d, d);
+  lv_obj_set_style_radius(o, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(o, col, 0);
+  lv_obj_set_style_bg_opa(o, opa, 0);
+  lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  return o;
+}
+
+void tileBackground(lv_obj_t *t) {
+  lv_obj_set_style_bg_color(t, COL_BG, 0);
+  lv_obj_set_style_bg_grad_color(t, COL_NAVY, 0);
+  lv_obj_set_style_bg_grad_dir(t, LV_GRAD_DIR_VER, 0);
+  lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+}
+
+// ================= UI objects =================
+lv_obj_t *tv, *tiles[4];
+lv_obj_t *dots[4];
+int curTile = 0;
+
+// clock
+lv_obj_t *clkTime, *clkAmPm, *clkDate, *clkBt, *clkWifi, *clkBatt, *clkPill, *clkPillTxt;
+// music
+lv_obj_t *musArc, *musArtBox, *musArt, *musNote, *musTitle, *musArtist, *musPos, *musDur, *musPlayLbl, *musHint, *musToast;
+lv_img_dsc_t artDsc;
+bool artShown = false;
+uint32_t toastUntil = 0;
+// hologram
+lv_obj_t *holoOrb[4], *holoCore[4], *holoMoon[4], *holoHint;
+bool holoPointUp = false;
+// settings
+lv_obj_t *setBt, *setWifi, *setWifi2, *setBatt, *setVer, *setSlider;
+// update overlay
+lv_obj_t *updBox, *updLbl, *updBar;
+
+// ================= Tile: Clock =================
+void goMusic(lv_event_t *e) { lv_obj_set_tile_id(tv, 1, 0, LV_ANIM_ON); }
+
+void buildClock(lv_obj_t *t) {
+  tileBackground(t);
+
+  // status row
+  lv_obj_t *row = lv_obj_create(t);
+  lv_obj_remove_style_all(row);
+  lv_obj_set_size(row, 220, 30);
+  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 52);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(row, 18, 0);
+  clkBt   = label(row, &lv_font_montserrat_20, COL_OFF, LV_SYMBOL_BLUETOOTH);
+  clkWifi = label(row, &lv_font_montserrat_20, COL_OFF, LV_SYMBOL_WIFI);
+  clkBatt = label(row, &lv_font_montserrat_18, COL_MUTED, LV_SYMBOL_BATTERY_FULL);
+
+  // glow ring behind the time
+  lv_obj_t *ring = lv_obj_create(t);
+  lv_obj_remove_style_all(ring);
+  lv_obj_set_size(ring, 330, 330);
+  lv_obj_align(ring, LV_ALIGN_CENTER, 0, -6);
+  lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_border_width(ring, 2, 0);
+  lv_obj_set_style_border_color(ring, COL_BLUE, 0);
+  lv_obj_set_style_border_opa(ring, LV_OPA_30, 0);
+  lv_obj_clear_flag(ring, LV_OBJ_FLAG_CLICKABLE);
+
+  clkTime = label(t, &font_clock, COL_TEXT, "--:--");
+  lv_obj_set_width(clkTime, 400);
+  lv_obj_set_style_text_align(clkTime, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_align(clkTime, LV_ALIGN_CENTER, 0, -34);
+
+  clkAmPm = label(t, &lv_font_montserrat_22, COL_BLUE, "");
+  lv_obj_align(clkAmPm, LV_ALIGN_CENTER, 0, 28);
+  clkDate = label(t, &lv_font_montserrat_22, COL_MUTED, "");
+  lv_obj_align(clkDate, LV_ALIGN_CENTER, 0, 62);
+
+  // now-playing pill (tap -> music)
+  clkPill = lv_obj_create(t);
+  lv_obj_remove_style_all(clkPill);
+  lv_obj_set_size(clkPill, 290, 50);
+  lv_obj_align(clkPill, LV_ALIGN_BOTTOM_MID, 0, -78);
+  lv_obj_set_style_radius(clkPill, 25, 0);
+  lv_obj_set_style_bg_color(clkPill, COL_CARD, 0);
+  lv_obj_set_style_bg_opa(clkPill, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_color(clkPill, COL_BLUE, 0);
+  lv_obj_set_style_border_width(clkPill, 1, 0);
+  lv_obj_set_style_border_opa(clkPill, LV_OPA_40, 0);
+  lv_obj_add_event_cb(clkPill, goMusic, LV_EVENT_CLICKED, NULL);
+  clkPillTxt = label(clkPill, &lv_font_montserrat_18, COL_TEXT, "");
+  lv_label_set_long_mode(clkPillTxt, LV_LABEL_LONG_SCROLL_CIRCULAR);
+  lv_obj_set_width(clkPillTxt, 250);
+  lv_obj_set_style_text_align(clkPillTxt, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_center(clkPillTxt);
+  lv_obj_add_flag(clkPill, LV_OBJ_FLAG_HIDDEN);
+}
+
+// ================= Tile: Music =================
+enum { AMS_PLAY_ = 0, AMS_PAUSE_ = 1, AMS_TOGGLE_ = 2, AMS_NEXT_ = 3, AMS_PREV_ = 4, AMS_VUP_ = 5, AMS_VDOWN_ = 6 };
+void amsCommand(uint8_t cmd);
+
+void showToast(const char *s) {
+  lv_label_set_text(musToast, s);
+  lv_obj_clear_flag(musToast, LV_OBJ_FLAG_HIDDEN);
+  toastUntil = millis() + 1100;
+}
+
+void onPrev(lv_event_t *e)   { amsCommand(AMS_PREV_);   showToast(LV_SYMBOL_PREV "  Previous"); }
+void onNext(lv_event_t *e)   { amsCommand(AMS_NEXT_);   showToast("Next  " LV_SYMBOL_NEXT); }
+void onToggle(lv_event_t *e) { amsCommand(AMS_TOGGLE_); }
+void onVolDn(lv_event_t *e)  { amsCommand(AMS_VDOWN_);  showToast(LV_SYMBOL_VOLUME_MID "  -"); }
+void onVolUp(lv_event_t *e)  { amsCommand(AMS_VUP_);    showToast(LV_SYMBOL_VOLUME_MAX "  +"); }
+
+lv_obj_t *iconBtn(lv_obj_t *parent, const char *sym, int size, bool filled, lv_event_cb_t cb, lv_obj_t **lblOut = nullptr) {
+  lv_obj_t *b = lv_btn_create(parent);
+  lv_obj_remove_style_all(b);
+  lv_obj_set_size(b, size, size);
+  lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(b, filled ? COL_BLUE : COL_CARD, 0);
+  lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(b, COL_ICE, LV_STATE_PRESSED);
+  lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *l = label(b, filled ? &lv_font_montserrat_28 : &lv_font_montserrat_22, COL_TEXT, sym);
+  lv_obj_center(l);
+  if (lblOut) *lblOut = l;
+  return b;
+}
+
+void buildMusic(lv_obj_t *t) {
+  tileBackground(t);
+
+  musArc = lv_arc_create(t);
+  lv_obj_set_size(musArc, 452, 452);
+  lv_obj_center(musArc);
+  lv_arc_set_rotation(musArc, 270);
+  lv_arc_set_bg_angles(musArc, 0, 360);
+  lv_arc_set_range(musArc, 0, 1000);
+  lv_arc_set_value(musArc, 0);
+  lv_obj_remove_style(musArc, NULL, LV_PART_KNOB);
+  lv_obj_clear_flag(musArc, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_arc_width(musArc, 6, LV_PART_MAIN);
+  lv_obj_set_style_arc_width(musArc, 6, LV_PART_INDICATOR);
+  lv_obj_set_style_arc_color(musArc, COL_CARD, LV_PART_MAIN);
+  lv_obj_set_style_arc_color(musArc, COL_BLUE, LV_PART_INDICATOR);
+
+  // album art (rounded)
+  musArtBox = lv_obj_create(t);
+  lv_obj_remove_style_all(musArtBox);
+  lv_obj_set_size(musArtBox, 170, 170);
+  lv_obj_align(musArtBox, LV_ALIGN_TOP_MID, 0, 46);
+  lv_obj_set_style_radius(musArtBox, 26, 0);
+  lv_obj_set_style_clip_corner(musArtBox, true, 0);
+  lv_obj_set_style_bg_color(musArtBox, COL_CARD, 0);
+  lv_obj_set_style_bg_opa(musArtBox, LV_OPA_COVER, 0);
+  lv_obj_clear_flag(musArtBox, LV_OBJ_FLAG_CLICKABLE);
+  musNote = label(musArtBox, &lv_font_montserrat_48, COL_BLUE, LV_SYMBOL_AUDIO);
+  lv_obj_center(musNote);
+  musArt = lv_img_create(musArtBox);
+  lv_obj_set_size(musArt, ART, ART);
+  lv_img_set_pivot(musArt, ART / 2, ART / 2);
+  lv_img_set_zoom(musArt, 218);   // 200px cover -> 170px
+  lv_obj_center(musArt);
+  lv_obj_add_flag(musArt, LV_OBJ_FLAG_HIDDEN);
+
+  musTitle = label(t, &lv_font_montserrat_24, COL_TEXT, "Nothing playing");
+  lv_label_set_long_mode(musTitle, LV_LABEL_LONG_SCROLL_CIRCULAR);
+  lv_obj_set_width(musTitle, 330);
+  lv_obj_set_style_text_align(musTitle, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_align(musTitle, LV_ALIGN_TOP_MID, 0, 228);
+
+  musArtist = label(t, &lv_font_montserrat_18, COL_MUTED, "");
+  lv_label_set_long_mode(musArtist, LV_LABEL_LONG_SCROLL_CIRCULAR);
+  lv_obj_set_width(musArtist, 300);
+  lv_obj_set_style_text_align(musArtist, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_align(musArtist, LV_ALIGN_TOP_MID, 0, 262);
+
+  musPos = label(t, &lv_font_montserrat_14, COL_MUTED, "0:00");
+  lv_obj_align(musPos, LV_ALIGN_TOP_MID, -70, 290);
+  musDur = label(t, &lv_font_montserrat_14, COL_MUTED, "0:00");
+  lv_obj_align(musDur, LV_ALIGN_TOP_MID, 70, 290);
+
+  // controls
+  lv_obj_t *row = lv_obj_create(t);
+  lv_obj_remove_style_all(row);
+  lv_obj_set_size(row, 300, 84);
+  lv_obj_align(row, LV_ALIGN_TOP_MID, 0, 314);
+  lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  iconBtn(row, LV_SYMBOL_PREV, 58, false, onPrev);
+  iconBtn(row, LV_SYMBOL_PLAY, 80, true, onToggle, &musPlayLbl);
+  iconBtn(row, LV_SYMBOL_NEXT, 58, false, onNext);
+
+  lv_obj_t *vrow = lv_obj_create(t);
+  lv_obj_remove_style_all(vrow);
+  lv_obj_set_size(vrow, 170, 46);
+  lv_obj_align(vrow, LV_ALIGN_TOP_MID, 0, 398);
+  lv_obj_set_flex_flow(vrow, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(vrow, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  iconBtn(vrow, LV_SYMBOL_MINUS, 40, false, onVolDn);
+  label(vrow, &lv_font_montserrat_18, COL_MUTED, LV_SYMBOL_VOLUME_MID);
+  iconBtn(vrow, LV_SYMBOL_PLUS, 40, false, onVolUp);
+
+  musHint = label(t, &lv_font_montserrat_16, COL_ICE, "");
+  lv_obj_set_width(musHint, 300);
+  lv_obj_set_style_text_align(musHint, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_align(musHint, LV_ALIGN_TOP_MID, 0, 120);
+  lv_obj_add_flag(musHint, LV_OBJ_FLAG_HIDDEN);
+
+  musToast = label(t, &lv_font_montserrat_18, COL_TEXT, "");
+  lv_obj_set_style_bg_color(musToast, COL_BLUE, 0);
+  lv_obj_set_style_bg_opa(musToast, LV_OPA_80, 0);
+  lv_obj_set_style_radius(musToast, 14, 0);
+  lv_obj_set_style_pad_hor(musToast, 14, 0);
+  lv_obj_set_style_pad_ver(musToast, 6, 0);
+  lv_obj_align(musToast, LV_ALIGN_TOP_MID, 0, 16);
+  lv_obj_add_flag(musToast, LV_OBJ_FLAG_HIDDEN);
+}
+
+// ================= Tile: Hologram =================
+void layoutHolo() {
+  int dist = holoPointUp ? 165 : 110;
+  for (int i = 0; i < 4; i++) {
+    float th = i * PI / 2.0f;
+    lv_obj_align(holoOrb[i], LV_ALIGN_CENTER, (int)(cosf(th) * dist), (int)(sinf(th) * dist));
+  }
+}
+
+void onHoloTap(lv_event_t *e) {
+  holoPointUp = !holoPointUp;
+  layoutHolo();
+  lv_label_set_text(holoHint, holoPointUp ? "Point-up layout" : "Point-down layout");
+  lv_obj_clear_flag(holoHint, LV_OBJ_FLAG_HIDDEN);
+}
+
+void buildHolo(lv_obj_t *t) {
+  lv_obj_set_style_bg_color(t, COL_BG, 0);
+  lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+  lv_obj_add_flag(t, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(t, onHoloTap, LV_EVENT_SHORT_CLICKED, NULL);
+
+  const uint32_t ring[6] = {0x001A5C, 0x003B9E, 0x0A5CE0, 0x2B7FFF, 0x7DB8FF, 0xDDEEFF};
+  for (int i = 0; i < 4; i++) {
+    holoOrb[i] = lv_obj_create(t);
+    lv_obj_remove_style_all(holoOrb[i]);
+    lv_obj_set_size(holoOrb[i], 160, 160);
+    lv_obj_clear_flag(holoOrb[i], LV_OBJ_FLAG_CLICKABLE);
+    for (int L = 0; L < 6; L++) {
+      int d = 84 - L * 13;
+      lv_obj_t *c = circle(holoOrb[i], d, lv_color_hex(ring[L]), (lv_opa_t)(110 + L * 29));
+      lv_obj_center(c);
+      if (L == 5) holoCore[i] = c;
+    }
+    holoMoon[i] = circle(holoOrb[i], 12, lv_color_hex(0x9CC8FF), LV_OPA_COVER);
+  }
+  layoutHolo();
+  holoHint = label(t, &lv_font_montserrat_16, COL_MUTED, "Tap to switch layout");
+  lv_obj_align(holoHint, LV_ALIGN_BOTTOM_MID, 0, -40);
+}
+
+void animateHolo() {
+  float tt = millis() / 1000.0f;
+  float a = tt * 1.6f;
+  int pulse = 14 + (int)(4 * sinf(tt * 2.0f));
   for (int i = 0; i < 4; i++) {
     float th = i * PI / 2.0f;
     float ux = cosf(th), uy = sinf(th), vx = -uy, vy = ux;
-    float ox = xo + CX + ux * orbDist, oy = CY + uy * orbDist;
-    for (int L = 9; L >= 1; L--) gfx->fillCircle(ox, oy, orbR * L / 9, holoColor(1.0f - L / 9.0f, pulse));
-    float mx = cosf(a) * orbR * 1.8f;
-    float my = sinf(a) * orbR * 0.45f * (holoPointUp ? -1 : 1);   // point-up mirrors the image
-    gfx->fillCircle(ox + vx * mx + ux * my, oy + vy * mx + uy * my, (sinf(a) > 0) ? 7 : 4, gfx->color565(120, 180, 255));
+    float mx = cosf(a) * 72;
+    float my = sinf(a) * 18 * (holoPointUp ? -1 : 1);
+    int px = (int)(vx * mx + ux * my), py = (int)(vy * mx + uy * my);
+    int r = sinf(a) > 0 ? 14 : 9;
+    lv_obj_set_size(holoMoon[i], r, r);
+    lv_obj_align(holoMoon[i], LV_ALIGN_CENTER, px, py);
+    lv_obj_set_size(holoCore[i], pulse, pulse);
+    lv_obj_center(holoCore[i]);
   }
 }
 
-void drawSettings(int xo) {
-  char b[48];
-  textCentered("Settings", 70, 3, C_BLUE, xo);
-  snprintf(b, sizeof(b), "Firmware v%d", FW_VERSION);
-  textCentered(b, 125, 2, C_WHITE, xo);
-  snprintf(b, sizeof(b), "Bluetooth: %s", amsReady ? "music linked" : bleConnected ? "connected" : "waiting");
-  textCentered(b, 160, 2, C_WHITE, xo);
-  if (wifiReady) snprintf(b, sizeof(b), "Wi-Fi: %s", WiFi.SSID().c_str());
-  else snprintf(b, sizeof(b), "Wi-Fi: setup needed");
-  textCentered(b, 195, 2, C_WHITE, xo, 30);
-  if (!wifiReady) {
-    snprintf(b, sizeof(b), "Join HoloWatch-Setup");
-    textCentered(b, 225, 2, C_GRAY, xo);
-    snprintf(b, sizeof(b), "Password: %s", apPass);
-    textCentered(b, 250, 2, C_GRAY, xo);
+// ================= Tile: Settings =================
+void onBright(lv_event_t *e) {
+  brightness = lv_slider_get_value(setSlider);
+  if (displayOn) panel->setBrightness(brightness);
+}
+
+void onForgetWifi(lv_event_t *e) {
+  wm.resetSettings();
+  delay(200);
+  ESP.restart();
+}
+
+lv_obj_t *settingRow(lv_obj_t *parent, const char *icon, lv_obj_t **valueOut) {
+  lv_obj_t *r = lv_obj_create(parent);
+  lv_obj_remove_style_all(r);
+  lv_obj_set_size(r, 320, 34);
+  lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(r, 12, 0);
+  label(r, &lv_font_montserrat_20, COL_BLUE, icon);
+  *valueOut = label(r, &lv_font_montserrat_18, COL_TEXT, "");
+  lv_label_set_long_mode(*valueOut, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(*valueOut, 280);
+  return r;
+}
+
+void buildSettings(lv_obj_t *t) {
+  tileBackground(t);
+  lv_obj_t *title = label(t, &lv_font_montserrat_28, COL_TEXT, "Settings");
+  lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 48);
+
+  lv_obj_t *col = lv_obj_create(t);
+  lv_obj_remove_style_all(col);
+  lv_obj_set_size(col, 320, 200);
+  lv_obj_align(col, LV_ALIGN_TOP_MID, 10, 96);
+  lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(col, 2, 0);
+  settingRow(col, LV_SYMBOL_BLUETOOTH, &setBt);
+  settingRow(col, LV_SYMBOL_WIFI, &setWifi);
+  lv_obj_t *r2 = settingRow(col, " ", &setWifi2);
+  lv_obj_set_style_text_color(setWifi2, COL_MUTED, 0);
+  (void)r2;
+  settingRow(col, LV_SYMBOL_BATTERY_FULL, &setBatt);
+  settingRow(col, LV_SYMBOL_REFRESH, &setVer);
+
+  lv_obj_t *bl = label(t, &lv_font_montserrat_16, COL_MUTED, LV_SYMBOL_EYE_OPEN "  Brightness");
+  lv_obj_align(bl, LV_ALIGN_TOP_MID, 0, 300);
+  setSlider = lv_slider_create(t);
+  lv_obj_set_width(setSlider, 260);
+  lv_obj_align(setSlider, LV_ALIGN_TOP_MID, 0, 332);
+  lv_slider_set_range(setSlider, 20, 255);
+  lv_slider_set_value(setSlider, brightness, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(setSlider, COL_CARD, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(setSlider, COL_BLUE, LV_PART_INDICATOR);
+  lv_obj_set_style_bg_color(setSlider, COL_ICE, LV_PART_KNOB);
+  lv_obj_add_event_cb(setSlider, onBright, LV_EVENT_VALUE_CHANGED, NULL);
+
+  lv_obj_t *fb = lv_btn_create(t);
+  lv_obj_set_size(fb, 170, 40);
+  lv_obj_align(fb, LV_ALIGN_TOP_MID, 0, 372);
+  lv_obj_set_style_radius(fb, 20, 0);
+  lv_obj_set_style_bg_color(fb, COL_CARD, 0);
+  lv_obj_set_style_shadow_width(fb, 0, 0);
+  lv_obj_add_event_cb(fb, onForgetWifi, LV_EVENT_LONG_PRESSED, NULL);
+  lv_obj_t *fl = label(fb, &lv_font_montserrat_14, COL_MUTED, "Hold: forget Wi-Fi");
+  lv_obj_center(fl);
+}
+
+// ================= Navigation dots + update overlay =================
+void onTileChanged(lv_event_t *e) {
+  lv_obj_t *act = lv_tileview_get_tile_act(tv);
+  for (int i = 0; i < 4; i++) {
+    if (tiles[i] == act) curTile = i;
   }
-  snprintf(b, sizeof(b), "Brightness %d%%", brightness * 100 / 255);
-  gfx->drawRoundRect(xo + CX - 130, 290, 260, 50, 14, C_BLUE);
-  textCentered(b, 307, 2, C_WHITE, xo);
-  textCentered("tap to change", 350, 1, C_GRAY, xo);
-}
-
-void drawPage(int p, int xo) {
-  switch (p) {
-    case 0: drawClock(xo); break;
-    case 1: drawNowPlaying(xo); break;
-    case 2: drawHologram(xo); break;
-    case 3: drawSettings(xo); break;
-  }
-}
-
-void render(int xoCurrent = 0, int other = -1, int xoOther = 0) {
-  gfx->fillScreen(C_BLACK);
-  drawPage(page, xoCurrent);
-  if (other >= 0) drawPage(other, xoOther);
-  if (page != 2 || other >= 0) drawPageDots();
-  if (millis() < toastUntil) {
-    gfx->fillRoundRect(CX - 90, 20, 180, 34, 12, C_DIM);
-    textCentered(toast, 30, 2, C_WHITE, 0);
-  }
-  gfx->flush();
-}
-
-void renderUpdating() {
-  gfx->fillScreen(C_BLACK);
-  textCentered("Updating...", 170, 3, C_CYAN, 0);
-  textCentered(updText, 230, 2, C_WHITE, 0);
-  textCentered("don't unplug", 262, 2, C_GRAY, 0);
-  if (updTotal > 0) {
-    int w = 300, x = (W - w) / 2;
-    gfx->drawRect(x, 300, w, 14, C_WHITE);
-    gfx->fillRect(x + 2, 302, (long)(w - 4) * updCur / updTotal, 10, C_CYAN);
-  }
-  gfx->flush();
-}
-
-void slideTo(int newPage, int dir) {   // dir: +1 = going right (content moves left)
-  const int STEPS = 7;
-  for (int s = 1; s <= STEPS; s++) {
-    float f = (float)s / STEPS;
-    f = 1 - (1 - f) * (1 - f);            // ease out
-    int off = (int)(W * f);
-    render(-dir * off, newPage, dir * (W - off));
-  }
-  page = newPage;
-}
-
-// ================= Touch & gestures =================
-bool readTouch(int &x, int &y) {
-  if (!touchOk) return false;
-  int16_t tx[1], ty[1];
-  if (touch.getPoint(tx, ty, 1) == 0) return false;
-  x = TOUCH_FLIP_X ? (W - 1 - tx[0]) : tx[0];
-  y = TOUCH_FLIP_Y ? (H - 1 - ty[0]) : ty[0];
-  return true;
-}
-
-bool fingerDown = false;
-int downX, downY, lastX, lastY;
-uint32_t downAt;
-
-void onTap(int x, int y) {
-  if (page == 1) {
-    if (y > 330) {
-      if (x < CX - 55) { amsCommand(AMS_PREV); showToast("Previous"); }
-      else if (x > CX + 55) { amsCommand(AMS_NEXT); showToast("Next"); }
-      else { amsCommand(AMS_TOGGLE); }
-    } else {
-      amsCommand(AMS_TOGGLE);
-    }
-  } else if (page == 2) {
-    holoPointUp = !holoPointUp;
-    showToast(holoPointUp ? "Point-up" : "Point-down");
-  } else if (page == 3) {
-    brightness = brightness >= 255 ? 64 : brightness >= 191 ? 255 : brightness + 64;
-    if (brightness > 255) brightness = 255;
-    panel->setBrightness(brightness);
+  for (int i = 0; i < 4; i++) {
+    lv_obj_set_size(dots[i], i == curTile ? 20 : 8, 8);
+    lv_obj_set_style_bg_color(dots[i], i == curTile ? COL_ICE : COL_OFF, 0);
   }
 }
 
-void onSwipe(int dx, int dy) {
-  if (abs(dx) > abs(dy)) {
-    if (dx < 0) slideTo((page + 1) % PAGES, +1);
-    else slideTo((page + PAGES - 1) % PAGES, -1);
-  } else if (page == 1) {
-    if (dy < 0) { amsCommand(AMS_VOL_UP); showToast("Volume +"); }
-    else { amsCommand(AMS_VOL_DOWN); showToast("Volume -"); }
+void buildUI() {
+  lv_obj_t *scr = lv_scr_act();
+  lv_obj_set_style_bg_color(scr, COL_BG, 0);
+
+  tv = lv_tileview_create(scr);
+  lv_obj_set_style_bg_color(tv, COL_BG, 0);
+  lv_obj_set_scrollbar_mode(tv, LV_SCROLLBAR_MODE_OFF);
+  tiles[0] = lv_tileview_add_tile(tv, 0, 0, LV_DIR_RIGHT);
+  tiles[1] = lv_tileview_add_tile(tv, 1, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
+  tiles[2] = lv_tileview_add_tile(tv, 2, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
+  tiles[3] = lv_tileview_add_tile(tv, 3, 0, LV_DIR_LEFT);
+  for (int i = 0; i < 4; i++) lv_obj_set_scrollbar_mode(tiles[i], LV_SCROLLBAR_MODE_OFF);
+  buildClock(tiles[0]);
+  buildMusic(tiles[1]);
+  buildHolo(tiles[2]);
+  buildSettings(tiles[3]);
+  lv_obj_add_event_cb(tv, onTileChanged, LV_EVENT_VALUE_CHANGED, NULL);
+
+  lv_obj_t *dotRow = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(dotRow);
+  lv_obj_set_size(dotRow, 90, 12);
+  lv_obj_align(dotRow, LV_ALIGN_BOTTOM_MID, 0, -14);
+  lv_obj_set_flex_flow(dotRow, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(dotRow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_column(dotRow, 6, 0);
+  lv_obj_clear_flag(dotRow, LV_OBJ_FLAG_CLICKABLE);
+  for (int i = 0; i < 4; i++) {
+    dots[i] = lv_obj_create(dotRow);
+    lv_obj_remove_style_all(dots[i]);
+    lv_obj_set_style_radius(dots[i], 4, 0);
+    lv_obj_set_style_bg_opa(dots[i], LV_OPA_COVER, 0);
+    lv_obj_clear_flag(dots[i], LV_OBJ_FLAG_CLICKABLE);
   }
+  onTileChanged(NULL);
+
+  updBox = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(updBox);
+  lv_obj_set_size(updBox, W, H);
+  lv_obj_set_style_bg_color(updBox, COL_BG, 0);
+  lv_obj_set_style_bg_opa(updBox, LV_OPA_COVER, 0);
+  lv_obj_t *ut = label(updBox, &lv_font_montserrat_28, COL_ICE, LV_SYMBOL_DOWNLOAD "  Updating");
+  lv_obj_align(ut, LV_ALIGN_CENTER, 0, -50);
+  updLbl = label(updBox, &lv_font_montserrat_20, COL_MUTED, "");
+  lv_obj_align(updLbl, LV_ALIGN_CENTER, 0, -6);
+  updBar = lv_bar_create(updBox);
+  lv_obj_set_size(updBar, 280, 10);
+  lv_obj_align(updBar, LV_ALIGN_CENTER, 0, 36);
+  lv_obj_set_style_bg_color(updBar, COL_CARD, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(updBar, COL_BLUE, LV_PART_INDICATOR);
+  lv_bar_set_range(updBar, 0, 1000);
+  lv_obj_t *un = label(updBox, &lv_font_montserrat_16, COL_MUTED, "Don't unplug");
+  lv_obj_align(un, LV_ALIGN_CENTER, 0, 70);
+  lv_obj_add_flag(updBox, LV_OBJ_FLAG_HIDDEN);
 }
 
-void handleTouch() {
-  int x, y;
-  bool down = readTouch(x, y);
-  if (down && !fingerDown) {
-    fingerDown = true; downX = lastX = x; downY = lastY = y; downAt = millis();
-  } else if (down) {
-    lastX = x; lastY = y;
-  } else if (!down && fingerDown) {
-    fingerDown = false;
-    int dx = lastX - downX, dy = lastY - downY;
-    if (abs(dx) > 60 || abs(dy) > 60) onSwipe(dx, dy);
-    else if (millis() - downAt < 600) onTap(downX, downY);
+// ================= Refresh from shared state =================
+void refreshUI(lv_timer_t *) {
+  char buf[96];
+
+  if (updating) {
+    lv_obj_clear_flag(updBox, LV_OBJ_FLAG_HIDDEN);
+    setText(updLbl, updText);
+    if (updTotal > 0) lv_bar_set_value(updBar, (int)(1000LL * updCur / updTotal), LV_ANIM_OFF);
+    return;
   }
+
+  // battery
+  bool hasBatt = pmuReady && PMU.isBatteryConnect();
+  int pct = hasBatt ? PMU.getBatteryPercent() : -1;
+  bool chg = hasBatt && PMU.isCharging();
+  const char *bsym = !hasBatt ? LV_SYMBOL_USB : chg ? LV_SYMBOL_CHARGE : pct > 75 ? LV_SYMBOL_BATTERY_FULL : pct > 50 ? LV_SYMBOL_BATTERY_3
+                   : pct > 25 ? LV_SYMBOL_BATTERY_2 : pct > 8 ? LV_SYMBOL_BATTERY_1 : LV_SYMBOL_BATTERY_EMPTY;
+  if (pct >= 0) snprintf(buf, sizeof(buf), "%s %d%%", bsym, pct); else snprintf(buf, sizeof(buf), "%s", bsym);
+  setText(clkBatt, buf);
+
+  // clock
+  struct tm t;
+  if (getLocalTime(&t, 0)) {
+    int h = t.tm_hour % 12; if (h == 0) h = 12;
+    snprintf(buf, sizeof(buf), "%d:%02d", h, t.tm_min);
+    setText(clkTime, buf);
+    setText(clkAmPm, t.tm_hour < 12 ? "AM" : "PM");
+    strftime(buf, sizeof(buf), "%A, %b %d", &t);
+    setText(clkDate, buf);
+  } else {
+    setText(clkTime, "--:--");
+    setText(clkDate, wifiReady ? "Syncing time..." : "Connect Wi-Fi for time");
+  }
+  lv_obj_set_style_text_color(clkBt, amsReady ? COL_BLUE : bleConnected ? COL_ICE : COL_OFF, 0);
+  lv_obj_set_style_text_color(clkWifi, wifiReady ? COL_GREEN : COL_OFF, 0);
+
+  char title[96], artist[96];
+  float dur; int st;
+  portENTER_CRITICAL(&stateMux);
+  strcpy(title, trackTitle); strcpy(artist, trackArtist); dur = trackDuration; st = playState;
+  portEXIT_CRITICAL(&stateMux);
+
+  if (title[0]) {
+    snprintf(buf, sizeof(buf), "%s  %s", st ? LV_SYMBOL_PLAY : LV_SYMBOL_PAUSE, title);
+    setText(clkPillTxt, buf);
+    lv_obj_clear_flag(clkPill, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_add_flag(clkPill, LV_OBJ_FLAG_HIDDEN);
+  }
+
+  // music
+  if (!bleConnected) {
+    setText(musHint, "Pair on iPhone:\nSettings > Bluetooth > HoloWatch");
+    lv_obj_clear_flag(musHint, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(musArtBox, LV_OBJ_FLAG_HIDDEN);
+  } else if (!amsReady) {
+    setText(musHint, "Linking to your music...");
+    lv_obj_clear_flag(musHint, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(musArtBox, LV_OBJ_FLAG_HIDDEN);
+  } else {
+    lv_obj_add_flag(musHint, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(musArtBox, LV_OBJ_FLAG_HIDDEN);
+  }
+  setText(musTitle, title[0] ? title : "Nothing playing");
+  setText(musArtist, artist);
+  setText(musPlayLbl, st ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+  float el = currentElapsed();
+  lv_arc_set_value(musArc, dur > 0 ? (int)(1000 * el / dur) : 0);
+  fmtTime(el, buf); setText(musPos, buf);
+  fmtTime(dur, buf); setText(musDur, buf);
+
+  if (artReady && !artShown) {
+    lv_img_cache_invalidate_src(&artDsc);
+    lv_img_set_src(musArt, &artDsc);
+    lv_obj_invalidate(musArt);
+    lv_obj_clear_flag(musArt, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(musNote, LV_OBJ_FLAG_HIDDEN);
+    artShown = true;
+  } else if (!artReady && artShown) {
+    lv_obj_add_flag(musArt, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(musNote, LV_OBJ_FLAG_HIDDEN);
+    artShown = false;
+  }
+  if (toastUntil && millis() > toastUntil) { lv_obj_add_flag(musToast, LV_OBJ_FLAG_HIDDEN); toastUntil = 0; }
+
+  // settings
+  setText(setBt, amsReady ? "iPhone music linked" : bleConnected ? "Connected" : "Waiting to pair");
+  if (wifiReady) {
+    snprintf(buf, sizeof(buf), "%s", WiFi.SSID().c_str());
+    setText(setWifi, buf);
+    setText(setWifi2, "");
+  } else {
+    setText(setWifi, "Join HoloWatch-Setup");
+    snprintf(buf, sizeof(buf), "Password: %s", apPass);
+    setText(setWifi2, buf);
+  }
+  if (pct >= 0) snprintf(buf, sizeof(buf), "%d%%%s", pct, chg ? "  charging" : ""); else snprintf(buf, sizeof(buf), "USB power");
+  setText(setBatt, buf);
+  snprintf(buf, sizeof(buf), "Firmware v%d", FW_VERSION);
+  setText(setVer, buf);
+}
+
+void holoTimer(lv_timer_t *) {
+  if (curTile == 2 && displayOn && !updating) animateHolo();
 }
 
 // ================= Setup / loop =================
@@ -651,7 +942,6 @@ void setup() {
   Serial.begin(115200);
   Wire.begin(IIC_SDA, IIC_SCL);
 
-  // Power chip: keep all rails on (needed on battery / power bank), set PWR button
   pmuReady = PMU.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (pmuReady) {
     PMU.disableTSPinMeasure();
@@ -661,23 +951,16 @@ void setup() {
     PMU.enableDC4(); PMU.enableDC5();
     PMU.enableALDO1(); PMU.enableALDO2(); PMU.enableALDO3(); PMU.enableALDO4();
     PMU.enableBLDO1(); PMU.enableBLDO2();
+    PMU.enableBattDetection();
+    PMU.enableBattVoltageMeasure();
     PMU.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
     PMU.clearIrqStatus();
     PMU.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
   }
 
   if (!panel->begin()) Serial.println("display begin failed");
-  gfx = new Arduino_Canvas(W, H, panel);
-  gfx->begin(GFX_SKIP_OUTPUT_BEGIN);
+  panel->fillScreen(0x0000);
   panel->setBrightness(brightness);
-  gfx->fillScreen(C_BLACK);
-  char ver[16];
-  snprintf(ver, sizeof(ver), "v%d", FW_VERSION);
-  textCentered("HoloWatch", 190, 4, C_CYAN, 0);
-  textCentered(ver, 250, 2, C_GRAY, 0);
-  gfx->flush();
-
-  artBuf = (uint16_t *)ps_malloc(ART * ART * 2);
 
   pinMode(TP_RESET, OUTPUT);
   digitalWrite(TP_RESET, LOW);  delay(30);
@@ -686,20 +969,53 @@ void setup() {
   touchOk = touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (touchOk) {
     touch.setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
-    touch.setMirrorXY(true, true);   // match this panel's orientation
-  } else {
-    Serial.println("touch init failed");
+    touch.setMirrorXY(true, true);
   }
+
+  artBuf = (uint16_t *)ps_malloc(ART * ART * 2);
+  if (artBuf) memset(artBuf, 0, ART * ART * 2);
+  memset(&artDsc, 0, sizeof(artDsc));
+  artDsc.header.always_zero = 0;
+  artDsc.header.w = ART;
+  artDsc.header.h = ART;
+  artDsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+  artDsc.data_size = ART * ART * 2;
+  artDsc.data = (const uint8_t *)artBuf;
+
+  // LVGL
+  lv_init();
+  lv_color_t *b1 = (lv_color_t *)heap_caps_malloc(W * BUF_LINES * sizeof(lv_color_t), MALLOC_CAP_DMA);
+  lv_color_t *b2 = (lv_color_t *)heap_caps_malloc(W * BUF_LINES * sizeof(lv_color_t), MALLOC_CAP_DMA);
+  lv_disp_draw_buf_init(&drawBuf, b1, b2, W * BUF_LINES);
+  static lv_disp_drv_t dd;
+  lv_disp_drv_init(&dd);
+  dd.hor_res = W;
+  dd.ver_res = H;
+  dd.flush_cb = lvFlush;
+  dd.rounder_cb = lvRounder;
+  dd.draw_buf = &drawBuf;
+  lv_disp_drv_register(&dd);
+  static lv_indev_drv_t id;
+  lv_indev_drv_init(&id);
+  id.type = LV_INDEV_TYPE_POINTER;
+  id.read_cb = lvTouch;
+  lv_indev_drv_register(&id);
+
+  const esp_timer_create_args_t ta = { .callback = &lvTick, .name = "lv_tick" };
+  esp_timer_handle_t th;
+  esp_timer_create(&ta, &th);
+  esp_timer_start_periodic(th, 2000);
+
+  buildUI();
+  lv_timer_create(refreshUI, 250, NULL);
+  lv_timer_create(holoTimer, 40, NULL);
+  refreshUI(NULL);
 
   startBLE();
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
-  delay(800);
 }
 
 void loop() {
-  if (updating) { renderUpdating(); delay(100); return; }
-
-  // PWR button short press: screen on/off
   if (pmuReady) {
     PMU.getIrqStatus();
     if (PMU.isPekeyShortPressIrq()) {
@@ -708,7 +1024,6 @@ void loop() {
     }
     PMU.clearIrqStatus();
   }
-  if (!displayOn) { if (amsSetupPending) setupAMS(); delay(50); return; }
 
   if (amsSetupPending) setupAMS();
 
@@ -725,7 +1040,6 @@ void loop() {
     }
   }
 
-  handleTouch();
-  render();
-  delay(10);
+  lv_timer_handler();
+  delay(5);
 }
