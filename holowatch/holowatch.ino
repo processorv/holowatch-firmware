@@ -1,4 +1,4 @@
-// HoloWatch firmware - Waveshare ESP32-S3-Touch-AMOLED-1.75
+﻿// HoloWatch firmware - Waveshare ESP32-S3-Touch-AMOLED-1.75
 // - 4-way glowing orb for a 4-sided Pepper's ghost pyramid
 // - Wi-Fi setup hotspot "HoloWatch-Setup" on first boot (no passwords in code)
 // - Updates itself from this repo's newest GitHub Release
@@ -12,6 +12,7 @@
 #include <HTTPUpdate.h>
 #include "Arduino_GFX_Library.h"
 #include "pin_config.h"
+#include "XPowersLib.h"
 #include "version.h"
 
 // ---------- Update source ----------
@@ -161,6 +162,24 @@ void setup() {
   gfx->fillScreen(RGB565_BLACK);
   gfx->setBrightness(255);
 
+  // Keep the board alive on battery/powerbank (AXP2101 PMU).
+  // Waveshare PWR key = PMU power key: 4s long-press to power off.
+  {
+    XPowersPMU power;
+    if (power.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
+      power.disableTSPinMeasure(); // TS not used as NTC on this board
+      power.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
+      power.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
+      // keep rails on while running on battery/powerbank
+      power.enableDC1(); power.enableDC2(); power.enableDC3();
+      power.enableDC4(); power.enableDC5();
+      power.enableALDO1(); power.enableALDO2(); power.enableALDO3(); power.enableALDO4();
+      power.enableBLDO1(); power.enableBLDO2();
+    } else {
+      Serial.println("AXP2101 not found (continuing without PMU config)");
+    }
+  }
+
   char ver[16];
   snprintf(ver, sizeof(ver), "v%d", FW_VERSION);
   showStatus("HoloWatch", ver);
@@ -184,9 +203,11 @@ void setup() {
   if (wifiReady) {
     checkForUpdate();
     lastCheck = millis();
+    gfx->fillScreen(RGB565_BLACK);
+    firstFrame = true;
   }
-  gfx->fillScreen(RGB565_BLACK);
-  firstFrame = true;
+  // Not connected: keep the setup instructions visible on screen.
+  // (Wi-Fi portal runs in the background via wm.process() in loop.)
 }
 
 void loop() {
