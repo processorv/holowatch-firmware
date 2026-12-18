@@ -248,15 +248,22 @@ void startBLE() {
   bleServer->setCallbacks(new ServerCB());
   bleServer->advertiseOnDisconnect(true);
 
-  // Advertise and "solicit" Apple's media + notification services so the iPhone offers them.
+  // Advertise and "solicit" Apple's notification (ANCS) + media (AMS) services.
+  // iPhones list an accessory in Settings > Bluetooth when it solicits ANCS.
   NimBLEAdvertisementData adv;
   adv.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
-  // AD type 0x15 = list of 128-bit service solicitation UUIDs (AMS), little-endian
-  uint8_t solicit[18] = {17, 0x15,
-    0xDC, 0xF8, 0x55, 0xAD, 0x02, 0xC5, 0xF4, 0x8E, 0x3A, 0x43, 0x36, 0x0F, 0x2B, 0x50, 0xD3, 0x89};
-  adv.addData(solicit, sizeof(solicit));
+  // AD type 0x15 = 128-bit service solicitation UUIDs (little-endian): ANCS 7905F431-B5CE-4E99-A40F-4B1E122D00D0
+  uint8_t ancs[18] = {17, 0x15,
+    0xD0, 0x00, 0x2D, 0x12, 0x1E, 0x4B, 0x0F, 0xA4, 0x99, 0x4E, 0xCE, 0xB5, 0x31, 0xF4, 0x05, 0x79};
+  adv.addData(ancs, sizeof(ancs));
+  adv.setAppearance(0x00C1);   // "Watch: sports watch" icon on the phone
+
   NimBLEAdvertisementData scan;
   scan.setName("HoloWatch");
+  // AMS 89D3502B-0F36-433A-8EF4-C502AD55F8DC
+  uint8_t ams[18] = {17, 0x15,
+    0xDC, 0xF8, 0x55, 0xAD, 0x02, 0xC5, 0xF4, 0x8E, 0x3A, 0x43, 0x36, 0x0F, 0x2B, 0x50, 0xD3, 0x89};
+  scan.addData(ams, sizeof(ams));
 
   NimBLEAdvertising *a = NimBLEDevice::getAdvertising();
   a->setAdvertisementData(adv);
