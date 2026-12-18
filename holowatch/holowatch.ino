@@ -74,7 +74,7 @@ uint16_t peerHandle = 0;
 NimBLEServer *bleServer = nullptr;
 NimBLERemoteCharacteristic *amsRemote = nullptr;
 
-const int ART = 200;
+const int ART = 170;
 uint16_t *artBuf = nullptr;
 volatile bool artReady = false;
 volatile bool artWanted = false;
@@ -277,7 +277,7 @@ void fetchArt() {
   k += 17;
   int e = body.indexOf('"', k);
   String art = body.substring(k, e);
-  art.replace("100x100bb", "200x200bb");
+  art.replace("100x100bb", "170x170bb");
 
   if (!http.begin(client, art)) return;
   if (http.GET() != 200) { http.end(); return; }
@@ -297,7 +297,7 @@ void fetchArt() {
   http.end();
 
   if (got > 0 && jpeg.openRAM(jbuf, got, artDraw)) {
-    jpeg.setPixelType(RGB565_LITTLE_ENDIAN);
+    jpeg.setPixelType(RGB565_BIG_ENDIAN);   // matches LV_COLOR_16_SWAP 1
     memset(artBuf, 0, ART * ART * 2);
     jpeg.decode(0, 0, 0);
     jpeg.close();
@@ -366,7 +366,7 @@ void netTask(void *) {
 
 // ================= LVGL display + touch drivers =================
 static lv_disp_draw_buf_t drawBuf;
-const int BUF_LINES = 40;
+const int BUF_LINES = 50;
 
 void lvRounder(lv_disp_drv_t *d, lv_area_t *a) {   // panel needs even-aligned windows
   if (a->x1 % 2) a->x1--;
@@ -375,10 +375,33 @@ void lvRounder(lv_disp_drv_t *d, lv_area_t *a) {   // panel needs even-aligned w
   if (!(a->y2 % 2)) a->y2++;
 }
 
+// Screen transfer runs on core 0 while LVGL draws the next chunk on core 1.
+SemaphoreHandle_t busLock;
+TaskHandle_t flushTaskH;
+lv_disp_drv_t *flushDrv;
+lv_area_t flushArea;
+lv_color_t *flushBuf;
+
 void lvFlush(lv_disp_drv_t *d, const lv_area_t *a, lv_color_t *c) {
-  uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
-  panel->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)&c->full, w, h);
-  lv_disp_flush_ready(d);
+  flushDrv = d; flushArea = *a; flushBuf = c;
+  xTaskNotifyGive(flushTaskH);
+}
+
+void flushTask(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    uint32_t w = flushArea.x2 - flushArea.x1 + 1, h = flushArea.y2 - flushArea.y1 + 1;
+    xSemaphoreTake(busLock, portMAX_DELAY);
+    panel->draw16bitBeRGBBitmap(flushArea.x1, flushArea.y1, (uint16_t *)flushBuf, w, h);   // already byte-swapped, no copy
+    xSemaphoreGive(busLock);
+    lv_disp_flush_ready(flushDrv);
+  }
+}
+
+void setBright(int b) {
+  xSemaphoreTake(busLock, portMAX_DELAY);
+  panel->setBrightness(b);
+  xSemaphoreGive(busLock);
 }
 
 void lvTouch(lv_indev_drv_t *d, lv_indev_data_t *data) {
@@ -431,10 +454,7 @@ lv_obj_t *circle(lv_obj_t *parent, int d, lv_color_t col, lv_opa_t opa) {
 }
 
 void tileBackground(lv_obj_t *t) {
-  lv_obj_set_style_bg_color(t, COL_BG, 0);
-  lv_obj_set_style_bg_grad_color(t, COL_NAVY, 0);
-  lv_obj_set_style_bg_grad_dir(t, LV_GRAD_DIR_VER, 0);
-  lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_opa(t, LV_OPA_TRANSP, 0);   // the tileview paints black once
 }
 
 // ================= UI objects =================
@@ -450,7 +470,7 @@ lv_img_dsc_t artDsc;
 bool artShown = false;
 uint32_t toastUntil = 0;
 // hologram
-lv_obj_t *holoOrb[4], *holoCore[4], *holoMoon[4], *holoHint;
+lv_obj_t *holoOrb[4], *holoMoon[4], *holoHint;
 bool holoPointUp = false;
 // settings
 lv_obj_t *setBt, *setWifi, *setWifi2, *setBatt, *setVer, *setSlider;
@@ -578,8 +598,6 @@ void buildMusic(lv_obj_t *t) {
   lv_obj_center(musNote);
   musArt = lv_img_create(musArtBox);
   lv_obj_set_size(musArt, ART, ART);
-  lv_img_set_pivot(musArt, ART / 2, ART / 2);
-  lv_img_set_zoom(musArt, 218);   // 200px cover -> 170px
   lv_obj_center(musArt);
   lv_obj_add_flag(musArt, LV_OBJ_FLAG_HIDDEN);
 
@@ -638,8 +656,47 @@ void buildMusic(lv_obj_t *t) {
 }
 
 // ================= Tile: Hologram =================
+// Each orb is one pre-rendered, fully opaque image (glow baked in on black),
+// so drawing it is a plain copy - no transparency blending every frame.
+const int ORB = 110;
+lv_color_t *orbPix = nullptr;
+lv_img_dsc_t orbDsc;
+
+void renderOrb() {
+  orbPix = (lv_color_t *)ps_malloc(ORB * ORB * sizeof(lv_color_t));
+  if (!orbPix) return;
+  const float c = (ORB - 1) / 2.0f;
+  for (int y = 0; y < ORB; y++) {
+    for (int x = 0; x < ORB; x++) {
+      float d = sqrtf((x - c) * (x - c) + (y - c) * (y - c)) / c;   // 0 center .. 1 edge
+      float r, g, b;
+      if (d < 0.42f) {                       // solid sphere with soft highlight
+        float k = d / 0.42f;
+        float hl = expf(-((x - c + 12) * (x - c + 12) + (y - c + 12) * (y - c + 12)) / 180.0f);
+        r = 40 + 30 * (1 - k) + 200 * hl;
+        g = 120 + 70 * (1 - k) + 130 * hl;
+        b = 255;
+        float rim = k > 0.85f ? (k - 0.85f) / 0.15f : 0;   // brighter rim
+        r += 60 * rim; g += 60 * rim;
+      } else {                                // glow falloff
+        float k = (d - 0.42f) / 0.58f;
+        float gl = powf(fmaxf(0, 1 - k), 2.4f);
+        r = 20 * gl; g = 90 * gl; b = 255 * gl;
+      }
+      r = fminf(255, r); g = fminf(255, g); b = fminf(255, b);
+      orbPix[y * ORB + x] = lv_color_make((uint8_t)r, (uint8_t)g, (uint8_t)b);
+    }
+  }
+  memset(&orbDsc, 0, sizeof(orbDsc));
+  orbDsc.header.w = ORB;
+  orbDsc.header.h = ORB;
+  orbDsc.header.cf = LV_IMG_CF_TRUE_COLOR;
+  orbDsc.data_size = ORB * ORB * sizeof(lv_color_t);
+  orbDsc.data = (const uint8_t *)orbPix;
+}
+
 void layoutHolo() {
-  int dist = holoPointUp ? 165 : 110;
+  int dist = holoPointUp ? 160 : 108;
   for (int i = 0; i < 4; i++) {
     float th = i * PI / 2.0f;
     lv_obj_align(holoOrb[i], LV_ALIGN_CENTER, (int)(cosf(th) * dist), (int)(sinf(th) * dist));
@@ -650,56 +707,42 @@ void onHoloTap(lv_event_t *e) {
   holoPointUp = !holoPointUp;
   layoutHolo();
   lv_label_set_text(holoHint, holoPointUp ? "Point-up layout" : "Point-down layout");
-  lv_obj_clear_flag(holoHint, LV_OBJ_FLAG_HIDDEN);
 }
 
 void buildHolo(lv_obj_t *t) {
-  lv_obj_set_style_bg_color(t, COL_BG, 0);
-  lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_opa(t, LV_OPA_TRANSP, 0);
   lv_obj_add_flag(t, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(t, onHoloTap, LV_EVENT_SHORT_CLICKED, NULL);
-
-  const uint32_t ring[6] = {0x001A5C, 0x003B9E, 0x0A5CE0, 0x2B7FFF, 0x7DB8FF, 0xDDEEFF};
+  renderOrb();
   for (int i = 0; i < 4; i++) {
-    holoOrb[i] = lv_obj_create(t);
-    lv_obj_remove_style_all(holoOrb[i]);
-    lv_obj_set_size(holoOrb[i], 160, 160);
+    holoOrb[i] = lv_img_create(t);
+    if (orbPix) lv_img_set_src(holoOrb[i], &orbDsc);
     lv_obj_clear_flag(holoOrb[i], LV_OBJ_FLAG_CLICKABLE);
-    for (int L = 0; L < 6; L++) {
-      int d = 84 - L * 13;
-      lv_obj_t *c = circle(holoOrb[i], d, lv_color_hex(ring[L]), (lv_opa_t)(110 + L * 29));
-      lv_obj_center(c);
-      if (L == 5) holoCore[i] = c;
-    }
-    holoMoon[i] = circle(holoOrb[i], 12, lv_color_hex(0x9CC8FF), LV_OPA_COVER);
+    holoMoon[i] = circle(t, 12, lv_color_hex(0xBFE0FF), LV_OPA_COVER);
   }
   layoutHolo();
   holoHint = label(t, &lv_font_montserrat_16, COL_MUTED, "Tap to switch layout");
   lv_obj_align(holoHint, LV_ALIGN_BOTTOM_MID, 0, -40);
 }
 
+// Only the small moons move, so each frame redraws a few tiny squares.
 void animateHolo() {
-  float tt = millis() / 1000.0f;
-  float a = tt * 1.6f;
-  int pulse = 14 + (int)(4 * sinf(tt * 2.0f));
+  float a = millis() / 1000.0f * 1.6f;
+  int dist = holoPointUp ? 160 : 108;
   for (int i = 0; i < 4; i++) {
     float th = i * PI / 2.0f;
     float ux = cosf(th), uy = sinf(th), vx = -uy, vy = ux;
-    float mx = cosf(a) * 72;
-    float my = sinf(a) * 18 * (holoPointUp ? -1 : 1);
-    int px = (int)(vx * mx + ux * my), py = (int)(vy * mx + uy * my);
-    int r = sinf(a) > 0 ? 14 : 9;
-    lv_obj_set_size(holoMoon[i], r, r);
+    float mx = cosf(a) * 62;
+    float my = sinf(a) * 16 * (holoPointUp ? -1 : 1);
+    int px = (int)(ux * dist + vx * mx + ux * my), py = (int)(uy * dist + vy * mx + uy * my);
     lv_obj_align(holoMoon[i], LV_ALIGN_CENTER, px, py);
-    lv_obj_set_size(holoCore[i], pulse, pulse);
-    lv_obj_center(holoCore[i]);
   }
 }
 
 // ================= Tile: Settings =================
 void onBright(lv_event_t *e) {
   brightness = lv_slider_get_value(setSlider);
-  if (displayOn) panel->setBrightness(brightness);
+  if (displayOn) setBright(brightness);
 }
 
 void onForgetWifi(lv_event_t *e) {
@@ -782,6 +825,7 @@ void buildUI() {
 
   tv = lv_tileview_create(scr);
   lv_obj_set_style_bg_color(tv, COL_BG, 0);
+  lv_obj_set_style_bg_opa(tv, LV_OPA_COVER, 0);
   lv_obj_set_scrollbar_mode(tv, LV_SCROLLBAR_MODE_OFF);
   tiles[0] = lv_tileview_add_tile(tv, 0, 0, LV_DIR_RIGHT);
   tiles[1] = lv_tileview_add_tile(tv, 1, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
@@ -843,9 +887,15 @@ void refreshUI(lv_timer_t *) {
   }
 
   // battery
-  bool hasBatt = pmuReady && PMU.isBatteryConnect();
-  int pct = hasBatt ? PMU.getBatteryPercent() : -1;
-  bool chg = hasBatt && PMU.isCharging();
+  static bool hasBatt = false, chg = false;
+  static int pct = -1;
+  static uint32_t lastBatt = 0;
+  if (lastBatt == 0 || millis() - lastBatt > 5000) {   // battery reads are slow I2C; 5s is plenty
+    lastBatt = millis() | 1;
+    hasBatt = pmuReady && PMU.isBatteryConnect();
+    pct = hasBatt ? PMU.getBatteryPercent() : -1;
+    chg = hasBatt && PMU.isCharging();
+  }
   const char *bsym = !hasBatt ? LV_SYMBOL_USB : chg ? LV_SYMBOL_CHARGE : pct > 75 ? LV_SYMBOL_BATTERY_FULL : pct > 50 ? LV_SYMBOL_BATTERY_3
                    : pct > 25 ? LV_SYMBOL_BATTERY_2 : pct > 8 ? LV_SYMBOL_BATTERY_1 : LV_SYMBOL_BATTERY_EMPTY;
   if (pct >= 0) snprintf(buf, sizeof(buf), "%s %d%%", bsym, pct); else snprintf(buf, sizeof(buf), "%s", bsym);
@@ -982,6 +1032,11 @@ void setup() {
   artDsc.data_size = ART * ART * 2;
   artDsc.data = (const uint8_t *)artBuf;
 
+  Wire.setClock(400000);   // faster touch + battery reads
+
+  busLock = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 5, &flushTaskH, 0);
+
   // LVGL
   lv_init();
   lv_color_t *b1 = (lv_color_t *)heap_caps_malloc(W * BUF_LINES * sizeof(lv_color_t), MALLOC_CAP_DMA);
@@ -1008,7 +1063,7 @@ void setup() {
 
   buildUI();
   lv_timer_create(refreshUI, 250, NULL);
-  lv_timer_create(holoTimer, 40, NULL);
+  lv_timer_create(holoTimer, 30, NULL);
   refreshUI(NULL);
 
   startBLE();
@@ -1016,11 +1071,13 @@ void setup() {
 }
 
 void loop() {
-  if (pmuReady) {
+  static uint32_t lastPmu = 0;
+  if (pmuReady && millis() - lastPmu > 100) {
+    lastPmu = millis();
     PMU.getIrqStatus();
     if (PMU.isPekeyShortPressIrq()) {
       displayOn = !displayOn;
-      panel->setBrightness(displayOn ? brightness : 0);
+      setBright(displayOn ? brightness : 0);
     }
     PMU.clearIrqStatus();
   }
@@ -1040,6 +1097,6 @@ void loop() {
     }
   }
 
-  lv_timer_handler();
-  delay(5);
+  uint32_t wait = lv_timer_handler();
+  delay(wait > 5 ? 5 : (wait < 1 ? 1 : wait));
 }
