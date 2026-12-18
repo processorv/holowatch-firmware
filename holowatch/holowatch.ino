@@ -1,0 +1,215 @@
+// HoloWatch firmware - Waveshare ESP32-S3-Touch-AMOLED-1.75
+// - 4-way glowing orb for a 4-sided Pepper's ghost pyramid
+// - Wi-Fi setup hotspot "HoloWatch-Setup" on first boot (no passwords in code)
+// - Updates itself from this repo's newest GitHub Release
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include "Arduino_GFX_Library.h"
+#include "pin_config.h"
+#include "version.h"
+
+// ---------- Update source ----------
+#define REPO "processorv/holowatch-firmware"
+const char *VERSION_URL  = "https://github.com/" REPO "/releases/latest/download/version.txt";
+const char *FIRMWARE_URL = "https://github.com/" REPO "/releases/latest/download/firmware.bin";
+const uint32_t CHECK_EVERY_MS = 5UL * 60UL * 1000UL;   // look for updates every 5 minutes
+
+// ---------- Display (same setup as Waveshare's HelloWorld) ----------
+Arduino_DataBus *bus = new Arduino_ESP32QSPI(
+  LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
+Arduino_CO5300 *gfx = new Arduino_CO5300(
+  bus, LCD_RESET, 0 /* rotation */, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
+
+// ---------- Hologram settings ----------
+const int CX = 233, CY = 233;   // center of the 466 x 466 screen
+int ORB_DIST = 110;             // pixels from center to each orb (bigger = farther out)
+int ORB_R    = 40;              // orb radius in pixels
+const int LAYERS = 9;           // glow layers
+
+float prevMX[4], prevMY[4];
+int   prevMR[4];
+bool  firstFrame = true;
+
+WiFiManager wm;
+bool wifiReady = false;
+char apPass[12];
+uint32_t lastCheck = 0;
+
+// ---------- Small text helpers ----------
+void centerText(const char *s, int y, uint8_t size, uint16_t color) {
+  int w = strlen(s) * 6 * size;
+  gfx->setTextSize(size);
+  gfx->setTextColor(color);
+  gfx->setCursor((LCD_WIDTH - w) / 2, y);
+  gfx->print(s);
+}
+
+void showStatus(const char *line1, const char *line2 = "", const char *line3 = "") {
+  gfx->fillScreen(RGB565_BLACK);
+  centerText(line1, 170, 3, RGB565_CYAN);
+  centerText(line2, 230, 2, RGB565_WHITE);
+  centerText(line3, 265, 2, RGB565_WHITE);
+  firstFrame = true;
+}
+
+void drawProgress(int cur, int total) {
+  if (total <= 0) return;
+  int w = 300, h = 14, x = (LCD_WIDTH - w) / 2, y = 300;
+  gfx->drawRect(x, y, w, h, RGB565_WHITE);
+  gfx->fillRect(x + 2, y + 2, (long)(w - 4) * cur / total, h - 4, RGB565_CYAN);
+}
+
+// ---------- Self-update from GitHub Releases ----------
+void checkForUpdate() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  WiFiClientSecure client;
+  client.setInsecure();   // prototype: skips certificate check (tighten before selling)
+
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(8000);
+  if (!http.begin(client, VERSION_URL)) return;
+  int code = http.GET();
+  if (code != 200) { http.end(); return; }
+  int latest = http.getString().toInt();
+  http.end();
+
+  Serial.printf("Running v%d, latest v%d\n", FW_VERSION, latest);
+  if (latest <= FW_VERSION) return;
+
+  char buf[32];
+  snprintf(buf, sizeof(buf), "v%d -> v%d", FW_VERSION, latest);
+  showStatus("Updating...", buf, "don't unplug");
+
+  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(true);
+  httpUpdate.onProgress(drawProgress);
+  t_httpUpdate_return r = httpUpdate.update(client, FIRMWARE_URL);
+
+  if (r == HTTP_UPDATE_FAILED) {
+    showStatus("Update failed", httpUpdate.getLastErrorString().c_str());
+    delay(3000);
+    gfx->fillScreen(RGB565_BLACK);
+    firstFrame = true;
+  }
+}
+
+// ---------- Hologram ----------
+uint16_t holoColor(float k, float bright) {   // k: 0 = outer edge, 1 = core
+  float r, g, b;
+  if (k < 0.5f) {             // deep blue -> bright blue
+    float t = k / 0.5f;
+    r = 0;
+    g = 20  * (1 - t) + 90 * t;
+    b = 140 * (1 - t) + 255 * t;
+  } else {                    // bright blue -> pale blue core
+    float t = (k - 0.5f) / 0.5f;
+    r = 0   * (1 - t) + 170 * t;
+    g = 90  * (1 - t) + 220 * t;
+    b = 255;
+  }
+  float s = bright * (0.25f + 0.75f * k);
+  return gfx->color565((uint8_t)fminf(255.0f, r * s),
+                       (uint8_t)fminf(255.0f, g * s),
+                       (uint8_t)fminf(255.0f, b * s));
+}
+
+void drawHologramFrame() {
+  float t     = millis() / 1000.0f;
+  float pulse = 0.75f + 0.25f * sinf(t * 2.0f);
+  float a     = t * 1.6f;
+
+  for (int i = 0; i < 4; i++) {
+    float th = i * PI / 2.0f;
+    float ux = cosf(th), uy = sinf(th);     // away from center
+    float vx = -uy,      vy = ux;           // sideways
+    float ox = CX + ux * ORB_DIST;
+    float oy = CY + uy * ORB_DIST;
+
+    if (!firstFrame) gfx->fillCircle(prevMX[i], prevMY[i], prevMR[i] + 1, RGB565_BLACK);
+
+    for (int L = LAYERS; L >= 1; L--) {
+      float k = 1.0f - (float)L / LAYERS;
+      int   r = ORB_R * L / LAYERS;
+      gfx->fillCircle(ox, oy, r, holoColor(k, pulse));
+    }
+
+    float mx = cosf(a) * ORB_R * 1.8f;
+    float my = sinf(a) * ORB_R * 0.45f;
+    int   mr = (sinf(a) > 0) ? 7 : 4;
+    float px = ox + vx * mx + ux * my;
+    float py = oy + vy * mx + uy * my;
+    gfx->fillCircle(px, py, mr, gfx->color565(120, 180, 255));
+    prevMX[i] = px; prevMY[i] = py; prevMR[i] = mr;
+  }
+  firstFrame = false;
+}
+
+// ---------- Setup / loop ----------
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(IIC_SDA, IIC_SCL);
+
+  if (!gfx->begin()) Serial.println("gfx->begin() failed!");
+  gfx->fillScreen(RGB565_BLACK);
+  gfx->setBrightness(255);
+
+  char ver[16];
+  snprintf(ver, sizeof(ver), "v%d", FW_VERSION);
+  showStatus("HoloWatch", ver);
+  delay(1500);
+
+  // Setup-hotspot password: 8 digits unique to this watch, shown only on its screen
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(apPass, sizeof(apPass), "%08lu", (unsigned long)(10000000UL + (uint32_t)(mac % 90000000ULL)));
+
+  WiFi.mode(WIFI_STA);
+  wm.setConfigPortalBlocking(false);
+  wm.setConfigPortalTimeout(0);
+  if (wm.autoConnect("HoloWatch-Setup", apPass)) {
+    wifiReady = true;
+  } else {
+    char pw[24];
+    snprintf(pw, sizeof(pw), "Password: %s", apPass);
+    showStatus("Wi-Fi setup", "Join HoloWatch-Setup", pw);
+  }
+
+  if (wifiReady) {
+    checkForUpdate();
+    lastCheck = millis();
+  }
+  gfx->fillScreen(RGB565_BLACK);
+  firstFrame = true;
+}
+
+void loop() {
+  if (!wifiReady) {
+    wm.process();
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiReady = true;
+      showStatus("Wi-Fi connected!");
+      delay(1000);
+      checkForUpdate();
+      lastCheck = millis();
+      gfx->fillScreen(RGB565_BLACK);
+      firstFrame = true;
+    }
+    delay(20);
+    return;   // keep the setup instructions on screen until Wi-Fi is set
+  }
+
+  if (millis() - lastCheck > CHECK_EVERY_MS) {
+    lastCheck = millis();
+    checkForUpdate();
+  }
+
+  drawHologramFrame();
+  delay(16);
+}

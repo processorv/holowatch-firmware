@@ -1,0 +1,59 @@
+name: Build firmware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "holowatch/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Waveshare board libraries (pinned)
+        run: |
+          git clone https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75 ws
+          git -C ws checkout 54816190c194c3a9cf612f85063899c89b18a776
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.10
+          arduino-cli lib install "WiFiManager@2.0.17"
+
+      - name: Stamp version
+        run: |
+          printf '#pragma once\n#define FW_VERSION %s\n' "${{ github.run_number }}" > holowatch/version.h
+          echo "${{ github.run_number }}" > version.txt
+
+      - name: Compile
+        run: |
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PartitionScheme=app3M_fat9M_16MB,CDCOnBoot=cdc" \
+            --libraries ws/examples/arduino/libraries \
+            --output-dir build \
+            holowatch
+          cp build/holowatch.ino.bin firmware.bin
+          ls -la build
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: fw-${{ github.run_number }}
+          name: Firmware v${{ github.run_number }}
+          make_latest: true
+          files: |
+            firmware.bin
+            version.txt
+            build/holowatch.ino.merged.bin
