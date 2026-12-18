@@ -27,8 +27,8 @@
 #include <JPEGDEC.h>
 #include "Arduino_GFX_Library.h"
 #include "TouchDrvCSTXXX.hpp"
+#include "pin_config.h"   // defines XPOWERS_CHIP_AXP2101, so it must come before XPowersLib
 #include "XPowersLib.h"
-#include "pin_config.h"
 #include "version.h"
 
 // ================= Settings =================
