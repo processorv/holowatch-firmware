@@ -19,7 +19,7 @@
 #define REPO "processorv/holowatch-firmware"
 const char *VERSION_URL  = "https://github.com/" REPO "/releases/latest/download/version.txt";
 const char *FIRMWARE_URL = "https://github.com/" REPO "/releases/latest/download/firmware.bin";
-const uint32_t CHECK_EVERY_MS = 5UL * 60UL * 1000UL;   // look for updates every 5 minutes
+const uint32_t CHECK_EVERY_MS = 60UL * 1000UL;   // look for updates every 60 seconds (auto, no restart needed)
 
 // ---------- Display (same setup as Waveshare's HelloWorld) ----------
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
@@ -41,6 +41,9 @@ WiFiManager wm;
 bool wifiReady = false;
 char apPass[12];
 uint32_t lastCheck = 0;
+XPowersPMU PMU;
+bool pmuReady = false;
+bool displayOn = true;
 
 // ---------- Small text helpers ----------
 void centerText(const char *s, int y, uint8_t size, uint16_t color) {
@@ -163,21 +166,22 @@ void setup() {
   gfx->setBrightness(255);
 
   // Keep the board alive on battery/powerbank (AXP2101 PMU).
-  // Waveshare PWR key = PMU power key: 4s long-press to power off.
-  {
-    XPowersPMU power;
-    if (power.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL)) {
-      power.disableTSPinMeasure(); // TS not used as NTC on this board
-      power.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
-      power.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
-      // keep rails on while running on battery/powerbank
-      power.enableDC1(); power.enableDC2(); power.enableDC3();
-      power.enableDC4(); power.enableDC5();
-      power.enableALDO1(); power.enableALDO2(); power.enableALDO3(); power.enableALDO4();
-      power.enableBLDO1(); power.enableBLDO2();
-    } else {
-      Serial.println("AXP2101 not found (continuing without PMU config)");
-    }
+  // PWR key: short press = toggle screen on/off, long press (4s) = power off.
+  pmuReady = PMU.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
+  if (pmuReady) {
+    PMU.disableTSPinMeasure(); // TS not used as NTC on this board
+    PMU.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
+    PMU.setPowerKeyPressOnTime(XPOWERS_POWERON_128MS);
+    // keep rails on while running on battery/powerbank
+    PMU.enableDC1(); PMU.enableDC2(); PMU.enableDC3();
+    PMU.enableDC4(); PMU.enableDC5();
+    PMU.enableALDO1(); PMU.enableALDO2(); PMU.enableALDO3(); PMU.enableALDO4();
+    PMU.enableBLDO1(); PMU.enableBLDO2();
+    PMU.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    PMU.clearIrqStatus();
+    PMU.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
+  } else {
+    Serial.println("AXP2101 not found (continuing without PMU config)");
   }
 
   char ver[16];
@@ -211,6 +215,19 @@ void setup() {
 }
 
 void loop() {
+  // PWR button (AXP2101): short press = screen on/off, long press (4s) = hardware power off.
+  if (pmuReady) {
+    PMU.getIrqStatus();
+    if (PMU.isPekeyShortPressIrq()) {
+      displayOn = !displayOn;
+      gfx->setBrightness(displayOn ? 255 : 0);
+      if (displayOn) { gfx->fillScreen(RGB565_BLACK); firstFrame = true; }
+      PMU.clearIrqStatus();
+    } else {
+      PMU.clearIrqStatus();
+    }
+  }
+
   if (!wifiReady) {
     wm.process();
     if (WiFi.status() == WL_CONNECTED) {
@@ -221,6 +238,8 @@ void loop() {
       lastCheck = millis();
       gfx->fillScreen(RGB565_BLACK);
       firstFrame = true;
+      displayOn = true;
+      gfx->setBrightness(255);
     }
     delay(20);
     return;   // keep the setup instructions on screen until Wi-Fi is set
@@ -228,9 +247,13 @@ void loop() {
 
   if (millis() - lastCheck > CHECK_EVERY_MS) {
     lastCheck = millis();
-    checkForUpdate();
+    checkForUpdate(); // auto-update (no restart needed to trigger the check)
   }
 
-  drawHologramFrame();
+  if (displayOn) {
+    drawHologramFrame();
+  } else {
+    delay(50); // screen off: idle but keep Wi-Fi alive for OTA checks
+  }
   delay(16);
 }
