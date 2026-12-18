@@ -45,28 +45,48 @@ XPowersPMU PMU;
 bool pmuReady = false;
 bool displayOn = true;
 
-// ---------- Small text helpers ----------
+// ---------- Small UI helpers ----------
 void centerText(const char *s, int y, uint8_t size, uint16_t color) {
-  int w = strlen(s) * 6 * size;
+  int w = (int)strlen(s) * 6 * size;
   gfx->setTextSize(size);
   gfx->setTextColor(color);
   gfx->setCursor((LCD_WIDTH - w) / 2, y);
   gfx->print(s);
 }
 
+void drawUiRing() {
+  // subtle decorative ring for the round display
+  gfx->drawCircle(CX, CY, 228, gfx->color565(40, 0, 70));
+  gfx->drawCircle(CX, CY, 227, gfx->color565(25, 0, 45));
+  gfx->drawCircle(CX, CY, 180, gfx->color565(18, 0, 35));
+}
+
 void showStatus(const char *line1, const char *line2 = "", const char *line3 = "") {
   gfx->fillScreen(RGB565_BLACK);
-  centerText(line1, 170, 3, RGB565_CYAN);
-  centerText(line2, 230, 2, RGB565_WHITE);
-  centerText(line3, 265, 2, RGB565_WHITE);
+  drawUiRing();
+  // purple accent dots
+  gfx->fillCircle(CX, 120, 5, gfx->color565(180, 80, 255));
+  gfx->fillCircle(CX - 18, 128, 3, gfx->color565(90, 40, 180));
+  gfx->fillCircle(CX + 18, 128, 3, gfx->color565(90, 40, 180));
+  centerText("HOLOWATCH", 150, 2, gfx->color565(180, 120, 255));
+  centerText(line1, 200, 3, gfx->color565(220, 170, 255));
+  centerText(line2, 255, 2, RGB565_WHITE);
+  centerText(line3, 285, 2, RGB565_WHITE);
   firstFrame = true;
 }
 
 void drawProgress(int cur, int total) {
   if (total <= 0) return;
-  int w = 300, h = 14, x = (LCD_WIDTH - w) / 2, y = 300;
-  gfx->drawRect(x, y, w, h, RGB565_WHITE);
-  gfx->fillRect(x + 2, y + 2, (long)(w - 4) * cur / total, h - 4, RGB565_CYAN);
+  int w = 280, h = 16, x = (LCD_WIDTH - w) / 2, y = 330;
+  gfx->drawRoundRect(x, y, w, h, 6, gfx->color565(120, 70, 180));
+  int fill = (int)((long)(w - 6) * cur / total);
+  if (fill < 0) fill = 0;
+  if (fill > w - 6) fill = w - 6;
+  gfx->fillRoundRect(x + 3, y + 3, fill, h - 6, 4, gfx->color565(180, 90, 255));
+  // percent
+  char pct[16];
+  snprintf(pct, sizeof(pct), "%d%%", (int)((long)100 * cur / total));
+  centerText(pct, 355, 2, gfx->color565(210, 180, 255));
 }
 
 // ---------- Self-update from GitHub Releases ----------
@@ -185,9 +205,9 @@ void setup() {
   }
 
   char ver[16];
-  snprintf(ver, sizeof(ver), "v%d", FW_VERSION);
-  showStatus("HoloWatch", ver);
-  delay(1500);
+  snprintf(ver, sizeof(ver), "firmware v%d", FW_VERSION);
+  showStatus("Booting", ver, "purple orb mode");
+  delay(1200);
 
   // Setup-hotspot password: 8 digits unique to this watch, shown only on its screen
   uint64_t mac = ESP.getEfuseMac();
@@ -199,9 +219,19 @@ void setup() {
   if (wm.autoConnect("HoloWatch-Setup", apPass)) {
     wifiReady = true;
   } else {
-    char pw[24];
-    snprintf(pw, sizeof(pw), "Password: %s", apPass);
-    showStatus("Wi-Fi setup", "Join HoloWatch-Setup", pw);
+    gfx->fillScreen(RGB565_BLACK);
+    drawUiRing();
+    gfx->fillCircle(CX, 120, 5, gfx->color565(180, 80, 255));
+    gfx->fillCircle(CX - 18, 128, 3, gfx->color565(90, 40, 180));
+    gfx->fillCircle(CX + 18, 128, 3, gfx->color565(90, 40, 180));
+    centerText("HOLOWATCH", 150, 2, gfx->color565(180, 120, 255));
+    centerText("Wi-Fi Setup", 200, 3, gfx->color565(220, 170, 255));
+    centerText("Join network:", 250, 2, RGB565_WHITE);
+    centerText("HoloWatch-Setup", 278, 2, gfx->color565(180, 220, 255));
+    centerText("Password:", 316, 2, RGB565_WHITE);
+    centerText(apPass, 344, 3, gfx->color565(255, 210, 120));
+    centerText("Then pick your Wi-Fi", 392, 2, RGB565_DARKGREY);
+    firstFrame = true;
   }
 
   if (wifiReady) {
@@ -232,8 +262,8 @@ void loop() {
     wm.process();
     if (WiFi.status() == WL_CONNECTED) {
       wifiReady = true;
-      showStatus("Wi-Fi connected!");
-      delay(1000);
+      showStatus("Wi-Fi connected", "Checking for updates...", "");
+      delay(800);
       checkForUpdate();
       lastCheck = millis();
       gfx->fillScreen(RGB565_BLACK);
