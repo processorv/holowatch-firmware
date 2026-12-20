@@ -1,0 +1,67 @@
+Name           Installed Available   Location Description
+bb_spi_lcd     2.9.10    -           user     -
+JPEGDEC        1.8.5     -           user     -
+NimBLE-Arduino 2.6.0     -           user     -
+WiFiManager    2.0.17    -           user     -
+
+/home/runner/work/holowatch-firmware/holowatch-firmware/holowatch/holowatch.ino: In function 'void textC(Arduino_GFX*, const char*, int, int, const uint8_t*, uint16_t)':
+/home/runner/work/holowatch-firmware/holowatch-firmware/holowatch/holowatch.ino:117:14: error: cannot convert 'const uint8_t*' {aka 'const unsigned char*'} to 'const GFXfont*'
+  117 |   g->setFont(font);
+      |              ^~~~
+      |              |
+      |              const uint8_t* {aka const unsigned char*}
+In file included from /home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/GFX_Library_for_Arduino/src/Arduino_GFX_Library.h:43,
+                 from /home/runner/work/holowatch-firmware/holowatch-firmware/holowatch/holowatch.ino:29:
+/home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/GFX_Library_for_Arduino/src/Arduino_GFX.h:339:31: note:   initializing argument 1 of 'void Arduino_GFX::setFont(const GFXfont*)'
+  339 |   void setFont(const GFXfont *f = NULL);
+      |                               ^
+/home/runner/work/holowatch-firmware/holowatch-firmware/holowatch/holowatch.ino: In function 'void renderHome()':
+/home/runner/work/holowatch-firmware/holowatch-firmware/holowatch/holowatch.ino:203:15: error: cannot convert 'const uint8_t [3681]' {aka 'const unsigned char [3681]'} to 'const GFXfont*'
+  203 |   cv->setFont(u8g2_font_helvB14_tf);
+      |               ^~~~~~~~~~~~~~~~~~~~
+      |               |
+      |               const uint8_t [3681] {aka const unsigned char [3681]}
+/home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/GFX_Library_for_Arduino/src/Arduino_GFX.h:339:31: note:   initializing argument 1 of 'void Arduino_GFX::setFont(const GFXfont*)'
+  339 |   void setFont(const GFXfont *f = NULL);
+      |                               ^
+/home/runner/work/holowatch-firmware/holowatch-firmware/holowatch/holowatch.ino:225:17: error: cannot convert 'const uint8_t [983]' {aka 'const unsigned char [983]'} to 'const GFXfont*'
+  225 |     cv->setFont(u8g2_font_logisoso62_tn);
+      |                 ^~~~~~~~~~~~~~~~~~~~~~~
+      |                 |
+      |                 const uint8_t [983] {aka const unsigned char [983]}
+/home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/GFX_Library_for_Arduino/src/Arduino_GFX.h:339:31: note:   initializing argument 1 of 'void Arduino_GFX::setFont(const GFXfont*)'
+  339 |   void setFont(const GFXfont *f = NULL);
+      |                               ^
+/home/runner/work/holowatch-firmware/holowatch-firmware/holowatch/holowatch.ino:227:17: error: cannot convert 'const uint8_t [3681]' {aka 'const unsigned char [3681]'} to 'const GFXfont*'
+  227 |     cv->setFont(u8g2_font_helvB14_tf);
+      |                 ^~~~~~~~~~~~~~~~~~~~
+      |                 |
+      |                 const uint8_t [3681] {aka const unsigned char [3681]}
+/home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/GFX_Library_for_Arduino/src/Arduino_GFX.h:339:31: note:   initializing argument 1 of 'void Arduino_GFX::setFont(const GFXfont*)'
+  339 |   void setFont(const GFXfont *f = NULL);
+      |                               ^
+
+[92mUsed library[0m            [92mVersion[0m [90mPath[0m
+[93mWire[0m                    3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/Wire[0m
+[93mWiFi[0m                    3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/WiFi[0m
+[93mNetworking[0m              3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/Network[0m
+[93mWiFiManager[0m             2.0.17  [90m/home/runner/Arduino/libraries/WiFiManager[0m
+[93mUpdate[0m                  3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/Update[0m
+[93mWebServer[0m               3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/WebServer[0m
+[93mFS[0m                      3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/FS[0m
+[93mDNSServer[0m               3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/DNSServer[0m
+[93mESP32 Async UDP[0m         3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/AsyncUDP[0m
+[93mNetworkClientSecure[0m     3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/NetworkClientSecure[0m
+[93mHTTPClient[0m              3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/HTTPClient[0m
+[93mHTTPUpdate[0m              3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/HTTPUpdate[0m
+[93mBLE[0m                     3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/BLE[0m
+[93mGFX Library for Arduino[0m 1.6.4   [90m/home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/GFX_Library_for_Arduino[0m
+[93mSPI[0m                     3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/SPI[0m
+[93mMylibrary[0m                       [90m/home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/Mylibrary[0m
+[93mXPowersLib[0m              0.2.6   [90m/home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/XPowersLib[0m
+[93mSensorLib[0m               0.3.1   [90m/home/runner/work/holowatch-firmware/holowatch-firmware/ws/examples/arduino/libraries/SensorLib[0m
+[93mHash[0m                    3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10/libraries/Hash[0m
+
+[92mUsed platform[0m [92mVersion[0m [90mPath[0m
+[93mesp32:esp32[0m   3.3.10  [90m/home/runner/.arduino15/packages/esp32/hardware/esp32/3.3.10[0m
+Error during build: exit status 1
