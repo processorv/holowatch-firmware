@@ -2,8 +2,8 @@
 //
 // Two screens - swipe left / right:
 //   1. Home: clock, date, battery %, Bluetooth / Wi-Fi, media controls (iPhone pairs as "HoloWatch")
-//   2. Galaxy: a rotating, tilted spiral galaxy drawn 4 times for the 4-sided pyramid.
-//      Tap it to switch between pyramid point-down and point-up layouts.
+//   2. Star: a glowing, rotating star with a flickering corona, drawn 4 times for the
+//      4-sided pyramid (point-down). Tap it to switch Sun / Blue giant / Red giant.
 //
 // Wi-Fi + updates run in the background on the other CPU core, so the screen never freezes.
 // Wi-Fi setup: join hotspot "HoloWatch-Setup" (password shown on the home screen).
@@ -93,7 +93,7 @@ class BleCallbacks : public BLEServerCallbacks {
 uint16_t C_BG, C_WHITE, C_BLUE, C_ICE, C_MUTED, C_CARD, C_RING, C_GREEN, C_AMBER, C_RED, C_OFF;
 
 // ---------- UI state ----------
-int page = 0;                 // 0 home, 1 galaxy
+int page = 0;                 // 0 home, 1 star
 bool homeDirty = true;
 int pressedBtn = -1;
 char actionText[48] = "";
@@ -258,152 +258,159 @@ void renderHome() {
   homeDirty = false;
 }
 
-// ================= Galaxy (4-way hologram) =================
-// A detailed face-on spiral galaxy is painted once at startup into a texture.
-// Each frame it is rotated, tilted (squashed) and copied to the 4 sides of the screen.
-const int TEX = 192;                 // texture size
-uint8_t *tex = nullptr;              // RGB888, TEX*TEX*3 (PSRAM)
-const int TW = 188, TH = 92;         // tile size on screen (wide x short)
-uint16_t *tileA = nullptr;           // rendered tile (big-endian RGB565, PSRAM)
-uint16_t *tileOut = nullptr;         // rotated copy sent to the screen (internal DMA RAM)
-bool pointUp = false;
-uint32_t lastGalaxyFrame = 0;
+// ================= Star (4-way hologram) =================
+// A glowing star (surface granulation, sunspots, limb darkening, flickering corona
+// with streamers) drawn 4 times, one per pyramid face.
+// Each copy fills the whole wedge of screen under its face (cut to the wedge's diagonal
+// edges so nothing bleeds into the neighbouring face).
+// Tap the screen: Sun -> Blue giant -> Red giant.
+const int TW = 210, TH = 140;        // tile: wide along the face x tall toward the edge
+const int DIST = 163;                // tile center distance from screen center (keeps tiles even-aligned)
+const int SR = 56;                   // star disk radius (px)
+const int LON = 256, LAT = 128;      // surface texture (longitude x latitude)
+
+struct StarPix { uint8_t type, a, b, c; };   // type 0 black, 1 disk (a=lat, b=lon, c=limb), 2 corona (a=dist, b=angle, c=edge fade)
+StarPix *spix = nullptr;             // TW*TH lookup (PSRAM)
+uint8_t *surf = nullptr;             // LON*LAT surface brightness (PSRAM)
+uint16_t *tileA = nullptr;           // rendered tile (big-endian RGB565)
+uint16_t *tileOut = nullptr;         // rotated copy sent to the screen
+uint16_t pal[256];                   // brightness -> color (big-endian)
+uint8_t innerGlow[256], outerGlow[256];
+int starType = 0;
+uint32_t lastStarFrame = 0;
 
 static uint32_t rngState = 0x12345678;
 static inline float frand() { rngState = rngState * 1664525u + 1013904223u; return (rngState >> 8) * (1.0f / 16777216.0f); }
-static inline float grand() { float u = fmaxf(frand(), 1e-6f), v = frand(); return sqrtf(-2.0f * logf(u)) * cosf(6.2831853f * v); }
-static inline float smooth(float a, float b, float x) { float t = fminf(1, fmaxf(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
 
-void splat(float *acc, float x, float y, float r, float g, float b) {   // bilinear add
-  int ix = (int)floorf(x), iy = (int)floorf(y);
-  float fx = x - ix, fy = y - iy;
-  float w[4] = { (1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy };
-  int px[4] = { ix, ix + 1, ix, ix + 1 }, py[4] = { iy, iy, iy + 1, iy + 1 };
-  for (int k = 0; k < 4; k++) {
-    if (px[k] < 0 || py[k] < 0 || px[k] >= TEX || py[k] >= TEX) continue;
-    float *p = acc + (py[k] * TEX + px[k]) * 3;
-    p[0] += r * w[k]; p[1] += g * w[k]; p[2] += b * w[k];
+// smooth value noise on a wrapping grid (wraps in longitude)
+float lattice[64][128];
+float vnoise(float x, float y, int period) {
+  int xi = (int)floorf(x), yi = (int)floorf(y);
+  float fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  int x0 = ((xi % period) + period) % period, x1 = (x0 + 1) % period;
+  int y0 = yi & 63, y1 = (yi + 1) & 63;
+  float a = lattice[y0][x0], b = lattice[y0][x1], c = lattice[y1][x0], d = lattice[y1][x1];
+  return (a + (b - a) * fx) + ((c + (d - c) * fx) - (a + (b - a) * fx)) * fy;
+}
+
+void buildPalette() {
+  // brightness ramps per star type: {stop, r, g, b}
+  static const float sun[6][4]  = {{0,0,0,0},{0.18f,110,18,0},{0.4f,255,80,0},{0.62f,255,170,30},{0.82f,255,235,160},{1,255,255,245}};
+  static const float blue[6][4] = {{0,0,0,0},{0.18f,10,20,110},{0.4f,30,90,255},{0.62f,90,170,255},{0.82f,190,225,255},{1,250,252,255}};
+  static const float red[6][4]  = {{0,0,0,0},{0.18f,90,0,0},{0.4f,220,30,10},{0.62f,255,90,20},{0.82f,255,170,90},{1,255,230,190}};
+  const float (*p)[4] = starType == 0 ? sun : starType == 1 ? blue : red;
+  for (int i = 0; i < 256; i++) {
+    float v = i / 255.0f;
+    int k = 0;
+    while (k < 4 && v > p[k + 1][0]) k++;
+    float t = (v - p[k][0]) / (p[k + 1][0] - p[k][0]);
+    uint8_t r = p[k][1] + (p[k + 1][1] - p[k][1]) * t;
+    uint8_t g = p[k][2] + (p[k + 1][2] - p[k][2]) * t;
+    uint8_t b = p[k][3] + (p[k + 1][3] - p[k][3]) * t;
+    uint16_t c = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+    pal[i] = (c >> 8) | (c << 8);
   }
 }
 
-void blob(float *acc, float x, float y, float sig, float r, float g, float b) {
-  int rad = (int)ceilf(sig * 3);
-  for (int dy = -rad; dy <= rad; dy++)
-    for (int dx = -rad; dx <= rad; dx++) {
-      int px = (int)x + dx, py = (int)y + dy;
-      if (px < 0 || py < 0 || px >= TEX || py >= TEX) continue;
-      float d2 = (px - x) * (px - x) + (py - y) * (py - y);
-      float k = expf(-d2 / (2 * sig * sig));
-      float *p = acc + (py * TEX + px) * 3;
-      p[0] += r * k; p[1] += g * k; p[2] += b * k;
-    }
-}
+void buildStar() {
+  spix = (StarPix *)ps_malloc(TW * TH * sizeof(StarPix));
+  surf = (uint8_t *)ps_malloc(LON * LAT);
+  if (!spix || !surf) return;
+  for (int y = 0; y < 64; y++) for (int x = 0; x < 128; x++) lattice[y][x] = frand();
 
-void buildGalaxyTexture() {
-  const float C = TEX / 2.0f, R = 88.0f;
-  const float WIND = 3.3f;          // how tightly the arms wind
-  float *acc = (float *)ps_malloc(TEX * TEX * 3 * sizeof(float));
-  tex = (uint8_t *)ps_malloc(TEX * TEX * 3);
-  if (!acc || !tex) { if (acc) free(acc); return; }
-
-  // smooth light: bulge, disc, arms
-  for (int y = 0; y < TEX; y++)
-    for (int x = 0; x < TEX; x++) {
-      float dx = x - C, dy = y - C;
-      float r = sqrtf(dx * dx + dy * dy) / R;
-      float th = atan2f(dy, dx);
-      float phi = th - logf(fmaxf(r, 0.04f)) * WIND;
-      float arm = powf(0.5f + 0.5f * cosf(2 * phi), 4);
-      float edge = 1 - smooth(0.82f, 1.02f, r);
-      float bulge = 0.9f * expf(-(r / 0.08f) * (r / 0.08f)) + 0.25f * expf(-r / 0.14f);
-      float disc = 1.6f * expf(-r / 0.36f) * edge * (0.08f + 0.6f * arm);
-      float mixb = smooth(0.1f, 0.6f, r);   // inner warm -> outer blue
-      float *p = acc + (y * TEX + x) * 3;
-      p[0] = bulge * 1.0f  + disc * (1.0f - 0.45f * mixb);
-      p[1] = bulge * 0.86f + disc * (0.85f - 0.1f * mixb);
-      p[2] = bulge * 0.62f + disc * (0.70f + 0.35f * mixb);
-    }
-
-  // stars: most on the arms, some scattered in the disc
-  for (int i = 0; i < 22000; i++) {
-    float r = -0.30f * logf(fmaxf(frand(), 1e-4f));
-    if (r > 0.98f || r < 0.03f) continue;
-    bool onArm = frand() < 0.72f;
-    float th = onArm ? logf(r) * WIND + (frand() < 0.5f ? 0 : 3.14159f) + grand() * 0.32f * (0.6f + r)
-                     : frand() * 6.2831853f;
-    float x = C + cosf(th) * r * R, y = C + sinf(th) * r * R;
-    float b = 0.10f + powf(frand(), 7) * 2.6f;
-    float cr, cg, cb;
-    if (onArm && frand() < 0.75f) { cr = 0.72f; cg = 0.84f; cb = 1.0f; }   // young blue-white
-    else { cr = 1.0f; cg = 0.86f; cb = 0.66f; }                              // older yellow
-    splat(acc, x, y, cr * b, cg * b, cb * b);
-    if (b > 1.3f) blob(acc, x, y, 0.9f, cr * 0.25f, cg * 0.25f, cb * 0.25f);
-  }
-
-  // pink star-forming knots along the arms
-  for (int i = 0; i < 70; i++) {
-    float r = 0.22f + frand() * 0.62f;
-    float th = logf(r) * WIND + (i & 1 ? 3.14159f : 0) + grand() * 0.18f;
-    blob(acc, C + cosf(th) * r * R, C + sinf(th) * r * R, 1.1f, 0.55f, 0.16f, 0.32f);
-  }
-
-  // dust lanes on the inner edge of each arm
-  for (int y = 0; y < TEX; y++)
-    for (int x = 0; x < TEX; x++) {
-      float dx = x - C, dy = y - C;
-      float r = sqrtf(dx * dx + dy * dy) / R;
-      float th = atan2f(dy, dx);
-      float phi = th - logf(fmaxf(r, 0.04f)) * WIND;
-      float dust = powf(0.5f + 0.5f * cosf(2 * phi + 0.75f), 10) * smooth(0.07f, 0.2f, r) * (1 - smooth(0.7f, 1.0f, r));
-      float k = 1 - 0.7f * dust;
-      float *p = acc + (y * TEX + x) * 3;
-      for (int c = 0; c < 3; c++) {
-        float v = 1 - expf(-1.9f * p[c] * k);    // tone map (bright: the plexiglass only reflects a little light)
-        tex[(y * TEX + x) * 3 + c] = (uint8_t)(fminf(1, v) * 255);
+  // surface: granulation (fine noise) + larger cells + a few sunspots
+  float spotLon[5], spotLat[5], spotR[5];
+  for (int i = 0; i < 5; i++) { spotLon[i] = frand() * LON; spotLat[i] = LAT * (0.3f + 0.4f * frand()); spotR[i] = 3 + frand() * 5; }
+  for (int y = 0; y < LAT; y++)
+    for (int x = 0; x < LON; x++) {
+      float n = 0.55f * vnoise(x / 4.0f, y / 4.0f, LON / 4) + 0.3f * vnoise(x / 2.0f + 7, y / 2.0f + 3, LON / 2)
+              + 0.15f * vnoise(x / 11.0f + 13, y / 11.0f, 23);
+      float v = 0.78f + 0.32f * (n - 0.5f);
+      for (int i = 0; i < 5; i++) {
+        float dx = fabsf(x - spotLon[i]); if (dx > LON / 2) dx = LON - dx;
+        float dy = y - spotLat[i];
+        float d = sqrtf(dx * dx + dy * dy) / spotR[i];
+        if (d < 1.6f) v *= (d < 0.6f ? 0.35f : 0.35f + 0.65f * (d - 0.6f));   // dark core + lighter edge
       }
+      surf[y * LON + x] = (uint8_t)(fminf(1, fmaxf(0, v)) * 255);
     }
-  free(acc);
-}
 
-// Tile is wide along the pyramid face (TW) and short toward the center (TH),
-// so each galaxy can be big without the 4 copies overlapping.
-// Render one tile: rotated by `ang`, tilted so the disc is squashed to `squash` along y.
-void renderGalaxyTile(float ang, float squash) {
-  const float galR = 90.0f;                    // galaxy radius on screen (px)
-  const float s = 88.0f / galR;                // texture px per screen px
-  const float ca = cosf(ang) * s, sa = sinf(ang) * s;
-  const int32_t TC = (TEX / 2) << 16;
-  for (int y = 0; y < TH; y++) {
-    float vy = (y - TH / 2 + 0.5f) / squash;
+  // per-pixel lookup for one tile (the "bottom" face; others are rotated copies)
+  const int cx = TW / 2, cy = TH / 2;
+  for (int y = 0; y < TH; y++)
     for (int x = 0; x < TW; x++) {
-      float ux = x - TW / 2 + 0.5f;
-      uint32_t rr = 0, gg = 0, bb = 0;
-      for (int tap = 0; tap < 2; tap++) {      // 2 taps along the squashed axis (less shimmer)
-        float v = vy + (tap ? 0.25f : -0.25f) / squash;
-        int32_t sx = (int32_t)((ux * ca - v * sa) * 65536.0f) + TC;
-        int32_t sy = (int32_t)((ux * sa + v * ca) * 65536.0f) + TC;
-        int ix = sx >> 16, iy = sy >> 16;
-        if (ix < 0 || iy < 0 || ix >= TEX - 1 || iy >= TEX - 1) continue;
-        uint32_t fx = (sx >> 8) & 255, fy = (sy >> 8) & 255;
-        const uint8_t *p00 = tex + (iy * TEX + ix) * 3;
-        const uint8_t *p10 = p00 + 3, *p01 = p00 + TEX * 3, *p11 = p01 + 3;
-        uint32_t w00 = (256 - fx) * (256 - fy), w10 = fx * (256 - fy), w01 = (256 - fx) * fy, w11 = fx * fy;
-        rr += p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
-        gg += p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
-        bb += p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+      StarPix &p = spix[y * TW + x];
+      p.type = 0; p.a = p.b = p.c = 0;
+      // position on screen relative to the screen center
+      int tang = x - cx;                     // along the face
+      int rad = y - cy + DIST;               // outward from the center
+      bool inWedge = abs(tang) <= rad - 3 && tang * tang + rad * rad <= 231 * 231;
+      if (!inWedge) continue;
+      float u = (x - cx + 0.5f) / SR;
+      float v = (y - cy + 0.5f) / SR;            // toward the screen edge = higher in the pyramid
+      float r2 = u * u + v * v;
+      if (r2 < 1) {
+        float z = sqrtf(1 - r2);
+        float lat = asinf(v);                       // -pi/2..pi/2
+        float lon = atan2f(u, z);                   // -pi/2..pi/2 on the visible side
+        p.type = 1;
+        p.a = (uint8_t)fminf(LAT - 1, (lat / 3.14159f + 0.5f) * LAT);
+        p.b = (uint8_t)((int)((lon / 6.28318f) * LON + LON) & 255);
+        p.c = (uint8_t)((0.42f + 0.58f * powf(z, 0.45f)) * 255);   // limb darkening
+      } else {
+        float d = (sqrtf(r2) - 1) * SR;              // px outside the disk
+        p.type = 2;
+        p.a = (uint8_t)fminf(255, d * 2);            // half-pixel units
+        p.b = (uint8_t)((int)((atan2f(v, u) / 6.28318f + 1) * 256) & 255);
+        // fade the glow out before it hits the tile / wedge / screen edges (no hard lines)
+        float e = fminf(fminf(x, TW - 1 - x), fminf(y, TH - 1 - y));
+        e = fminf(e, (rad - abs(tang)) * 0.7071f);
+        e = fminf(e, 231 - sqrtf((float)(tang * tang + rad * rad)));
+        float f = fminf(1, fmaxf(0, e / 16.0f));
+        p.c = (uint8_t)(f * f * (3 - 2 * f) * 255);
       }
-      uint32_t r8 = rr >> 17, g8 = gg >> 17, b8 = bb >> 17;
-      uint16_t px = ((r8 & 0xF8) << 8) | ((g8 & 0xFC) << 3) | (b8 >> 3);
-      tileA[y * TW + x] = (px >> 8) | (px << 8);   // big-endian for the panel
     }
+  for (int i = 0; i < 256; i++) {
+    float d = i / 2.0f;
+    innerGlow[i] = (uint8_t)fminf(255, 235 * expf(-d / 5.0f));
+    outerGlow[i] = (uint8_t)fminf(255, 150 * expf(-d / 22.0f));
+  }
+  buildPalette();
+}
+
+void renderStarTile(float t) {
+  // corona brightness by angle: slow streamers + a drifting prominence
+  uint8_t ang[256];
+  float promA = fmodf(t * 0.11f, 1.0f) * 256;
+  for (int i = 0; i < 256; i++) {
+    float a = i * 6.28318f / 256;
+    float s = 0.62f + 0.22f * sinf(a * 5 + t * 0.6f) + 0.14f * sinf(a * 11 - t * 1.1f) + 0.08f * sinf(a * 23 + t * 2.3f);
+    float dp = fabsf(i - promA); if (dp > 128) dp = 256 - dp;
+    s += 0.9f * expf(-dp * dp / 18.0f) * (0.75f + 0.25f * sinf(t * 1.7f));
+    ang[i] = (uint8_t)fminf(255, fmaxf(0, s * 160));
+  }
+  int lonShift = (int)(t * 6.0f) & 255;          // surface rotation
+  float pulse = 1.0f + 0.04f * sinf(t * 1.3f);
+  for (int i = 0; i < TW * TH; i++) {
+    const StarPix &p = spix[i];
+    if (p.type == 0) { tileA[i] = 0; continue; }
+    int v;
+    if (p.type == 1) {
+      int s = surf[p.a * LON + ((p.b + lonShift) & 255)];
+      v = (s * p.c) >> 8;
+      v = 60 + (v * 195) / 255;                  // keep the disk bright
+    } else {
+      v = innerGlow[p.a] + ((outerGlow[p.a] * ang[p.b]) >> 8);
+      v = (int)(v * pulse);
+      v = (v * p.c) >> 8;
+    }
+    tileA[i] = pal[v > 255 ? 255 : v];
   }
 }
 
-// side: 0 bottom, 1 left, 2 top, 3 right. The squashed axis always points at the center.
-// Farther from the center = the galaxy floats higher inside a point-down pyramid.
-// 188 puts it near the screen edge: as high as this 1.75" screen allows.
+// side: 0 bottom, 1 left, 2 top, 3 right
 void blitTile(int side) {
-  int dist = pointUp ? 150 : 188;
   int w, h;
   if (side == 0 || side == 2) { w = TW; h = TH; } else { w = TH; h = TW; }
   for (int y = 0; y < h; y++)
@@ -417,24 +424,23 @@ void blitTile(int side) {
       }
       tileOut[y * w + x] = tileA[sy * TW + sx];
     }
-  int ox = CX - w / 2, oy = CY - h / 2;
-  if (side == 0) oy += dist; else if (side == 2) oy -= dist;
-  else if (side == 1) ox -= dist; else ox += dist;
+  int ox = CX - w / 2, oy = CY - h / 2;          // all positions come out even (panel needs that)
+  if (side == 0) oy += DIST; else if (side == 2) oy -= DIST;
+  else if (side == 1) ox -= DIST; else ox += DIST;
   panel->draw16bitBeRGBBitmap(ox, oy, tileOut, w, h);
 }
 
-void enterGalaxy() {
+void enterStar() {
   page = 1;
   panel->fillScreen(0x0000);
-  lastGalaxyFrame = 0;
+  lastStarFrame = 0;
 }
 
-void galaxyFrame() {
-  if (!tex || !tileA || !tileOut) return;
-  if (millis() - lastGalaxyFrame < 33) return;   // ~30 fps
-  lastGalaxyFrame = millis();
-  float ang = millis() / 1000.0f * 0.45f;
-  renderGalaxyTile(ang, 0.42f);
+void starFrame() {
+  if (!spix || !surf || !tileA || !tileOut) return;
+  if (millis() - lastStarFrame < 33) return;   // ~30 fps
+  lastStarFrame = millis();
+  renderStarTile(millis() / 1000.0f);
   for (int s = 0; s < 4; s++) blitTile(s);
 }
 
@@ -496,11 +502,11 @@ void pollTouch() {
     tDown = false;
     int dx = tlx - tsx, dy = tly - tsy;
     if (abs(dx) > 70 && abs(dx) > abs(dy)) {            // swipe
-      if (dx < 0 && page == 0) enterGalaxy();
+      if (dx < 0 && page == 0) enterStar();
       else if (dx > 0 && page == 1) { page = 0; homeDirty = true; }
     } else if (abs(dx) < 30 && abs(dy) < 30) {          // tap
       if (page == 0 && pressedBtn >= 0) doButton(pressedBtn);
-      else if (page == 1) { pointUp = !pointUp; panel->fillScreen(0x0000); }
+      else if (page == 1) { starType = (starType + 1) % 3; buildPalette(); }
     }
     if (pressedBtn >= 0) { pressedBtn = -1; homeDirty = true; }
   }
@@ -607,7 +613,7 @@ void setupBle() {
   hid->reportMap((uint8_t *)reportMap, sizeof(reportMap));
   hid->startServices();
   BLEAdvertising *adv = server->getAdvertising();
-  adv->setAppearance(HID_KEYBOARD);
+  adv->setAppearance(0x0180);   // "remote control", so the iPhone doesn't treat it as a keyboard and hide its own
   adv->addServiceUUID(hid->hidService()->getUUID());
   adv->setScanResponse(true);
   adv->start();
@@ -675,11 +681,11 @@ void setup() {
   cv = new Arduino_Canvas(SW, SH, panel);
   cv->begin(GFX_SKIP_OUTPUT_BEGIN);
 
-  // galaxy buffers + texture (painted once, ~0.3s)
+  // star buffers + lookup tables (built once)
   tileA = (uint16_t *)ps_malloc(TW * TH * 2);
   tileOut = (uint16_t *)heap_caps_malloc(TW * TH * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
   if (!tileOut) tileOut = (uint16_t *)ps_malloc(TW * TH * 2);
-  buildGalaxyTexture();
+  buildStar();
 
   uint64_t mac = ESP.getEfuseMac();
   snprintf(apPass, sizeof(apPass), "%08lu", (unsigned long)(10000000UL + (uint32_t)(mac % 90000000ULL)));
@@ -736,7 +742,7 @@ void loop() {
     if (homeDirty) renderHome();
     delay(2);
   } else {
-    galaxyFrame();
+    starFrame();
     delay(1);
   }
 }
