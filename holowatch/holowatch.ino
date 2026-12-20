@@ -1,8 +1,13 @@
 // HoloWatch firmware - Waveshare ESP32-S3-Touch-AMOLED-1.75
-// - BLE media controller for iPhone (ESP32-S3 BLE HID): play/pause/next/prev/volume
-// - Touchscreen buttons + IMU wrist-flick gestures
-// - Wi-Fi OTA updates from GitHub Releases (background, non-blocking)
-// - PWR button: short press = screen on/off, long press (4s) = power off
+//
+// Two screens - swipe left / right:
+//   1. Home: clock, date, battery %, Bluetooth / Wi-Fi, media controls (iPhone pairs as "HoloWatch")
+//   2. Galaxy: a rotating, tilted spiral galaxy drawn 4 times for the 4-sided pyramid.
+//      Tap it to switch between pyramid point-down and point-up layouts.
+//
+// Wi-Fi + updates run in the background on the other CPU core, so the screen never freezes.
+// Wi-Fi setup: join hotspot "HoloWatch-Setup" (password shown on the home screen).
+// PWR button: short press = screen on/off, hold 4s = power off.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -11,8 +16,8 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
-#include <math.h>
 #include <time.h>
+#include <math.h>
 
 #include <BLEDevice.h>
 #include <BLEUtils.h>
@@ -22,370 +27,611 @@
 #include <HIDTypes.h>
 
 #include "Arduino_GFX_Library.h"
-#include "pin_config.h"
+#include "pin_config.h"      // must come before XPowersLib (defines the PMU chip)
 #include "XPowersLib.h"
 #include "SensorQMI8658.hpp"
 #include "TouchDrvCSTXXX.hpp"
+#include "fonts.h"
 #include "version.h"
 
 // ---------- Update source ----------
 #define REPO "processorv/holowatch-firmware"
 const char *VERSION_URL  = "https://github.com/" REPO "/releases/latest/download/version.txt";
 const char *FIRMWARE_URL = "https://github.com/" REPO "/releases/latest/download/firmware.bin";
-const uint32_t CHECK_EVERY_MS = 60UL * 1000UL; // auto-check every 60s
+const uint32_t CHECK_EVERY_MS = 60UL * 1000UL;
+const char *TIMEZONE = "CST6CDT,M3.2.0,M11.1.0";   // US Central
 
 // ---------- Display ----------
+static const int SW = 466, SH = 466, CX = 233, CY = 233;
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
-Arduino_CO5300 *gfx = new Arduino_CO5300(
-  bus, LCD_RESET, 0 /* rotation */, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
+Arduino_CO5300 *panel = new Arduino_CO5300(
+  bus, LCD_RESET, 0, LCD_WIDTH, LCD_HEIGHT, 6, 0, 0, 0);
+Arduino_Canvas *cv = nullptr;   // home screen is drawn here, then sent in one go
 
 // ---------- Peripherals ----------
 XPowersPMU PMU;
 bool pmuReady = false;
 bool displayOn = true;
-
 SensorQMI8658 qmi;
 bool imuReady = false;
-
 TouchDrvCST92xx touch;
 bool touchReady = false;
-volatile bool touchPending = false;
 
-// ---------- Wi-Fi / OTA ----------
+// ---------- Shared with the network task ----------
 WiFiManager wm;
-bool wifiReady = false;
 char apPass[12];
-uint32_t lastCheck = 0;
-String otaStatus = "WiFi: starting";
+volatile bool wifiReady = false;
+volatile bool updating = false;
+volatile bool loopPaused = false;
 
-// ---------- BLE HID (media consumer control) ----------
+// ---------- BLE HID (media keys) ----------
 BLEHIDDevice *hid = nullptr;
 BLECharacteristic *inputMedia = nullptr;
-bool bleConnected = false;
-bool bleAdvertising = false;
+volatile bool bleConnected = false;
 
 static const uint8_t REPORT_ID_MEDIA = 1;
 static const uint8_t reportMap[] = {
-  0x05, 0x0C,       // Usage Page (Consumer)
-  0x09, 0x01,       // Usage (Consumer Control)
-  0xA1, 0x01,       // Collection (Application)
-  0x85, REPORT_ID_MEDIA, // Report ID (1)
-  0x15, 0x00,       // Logical Minimum (0)
-  0x25, 0x01,       // Logical Maximum (1)
-  0x09, 0xCD,       // Usage (Play/Pause)
-  0x09, 0xB5,       // Usage (Scan Next Track)
-  0x09, 0xB6,       // Usage (Scan Previous Track)
-  0x09, 0xEA,       // Usage (Volume Down)
-  0x09, 0xE9,       // Usage (Volume Up)
-  0x09, 0xE2,       // Usage (Mute)
-  0x75, 0x01,       // Report Size (1)
-  0x95, 0x06,       // Report Count (6)
-  0x81, 0x02,       // Input (Data,Var,Abs)
-  0x75, 0x01,       // Report Size (1)
-  0x95, 0x02,       // Report Count (2) padding
-  0x81, 0x03,       // Input (Const,Var,Abs)
-  0xC0              // End Collection
+  0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, REPORT_ID_MEDIA,
+  0x15, 0x00, 0x25, 0x01,
+  0x09, 0xCD, 0x09, 0xB5, 0x09, 0xB6, 0x09, 0xEA, 0x09, 0xE9, 0x09, 0xE2,
+  0x75, 0x01, 0x95, 0x06, 0x81, 0x02,
+  0x75, 0x01, 0x95, 0x02, 0x81, 0x03,
+  0xC0
 };
-
 enum MediaKey : uint8_t {
-  MEDIA_PLAY_PAUSE = 0x01,
-  MEDIA_NEXT       = 0x02,
-  MEDIA_PREV       = 0x04,
-  MEDIA_VOL_DOWN   = 0x08,
-  MEDIA_VOL_UP     = 0x10,
-  MEDIA_MUTE       = 0x20
+  MEDIA_PLAY_PAUSE = 0x01, MEDIA_NEXT = 0x02, MEDIA_PREV = 0x04,
+  MEDIA_VOL_DOWN = 0x08, MEDIA_VOL_UP = 0x10
 };
 
 class BleCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer* pServer) override {
-    bleConnected = true;
-    bleAdvertising = false;
+  void onConnect(BLEServer *) override { bleConnected = true; }
+  void onDisconnect(BLEServer *) override { bleConnected = false; BLEDevice::startAdvertising(); }
+};
+
+// ---------- Colors ----------
+uint16_t C_BG, C_WHITE, C_BLUE, C_ICE, C_MUTED, C_CARD, C_RING, C_GREEN, C_AMBER, C_RED, C_OFF;
+
+// ---------- UI state ----------
+int page = 0;                 // 0 home, 1 galaxy
+bool homeDirty = true;
+int pressedBtn = -1;
+char actionText[48] = "";
+uint32_t actionUntil = 0;
+int lastMinuteDrawn = -2;
+int battPct = -1; bool battChg = false; bool battHas = false;
+uint32_t lastBattRead = 0;
+bool lastBle = false, lastWifi = false;
+
+struct Btn { int16_t x, y, r; uint8_t key; const char *name; };
+Btn btns[5] = {
+  { 128, 292, 42, MEDIA_PREV,       "Previous" },
+  { 233, 292, 54, MEDIA_PLAY_PAUSE, "Play / Pause" },
+  { 338, 292, 42, MEDIA_NEXT,       "Next" },
+  { 172, 392, 32, MEDIA_VOL_DOWN,   "Volume down" },
+  { 294, 392, 32, MEDIA_VOL_UP,     "Volume up" },
+};
+
+// ================= Text helpers =================
+void textC(Arduino_GFX *g, const char *s, int cx, int baseline, const uint8_t *font, uint16_t col) {
+  g->setFont(font);
+  int16_t x1, y1; uint16_t w, h;
+  g->getTextBounds(s, 0, baseline, &x1, &y1, &w, &h);
+  g->setTextColor(col);
+  g->setCursor(cx - (int)w / 2 - x1, baseline);
+  g->print(s);
+}
+
+// ================= Battery =================
+void readBattery() {
+  if (!pmuReady) return;
+  battHas = PMU.isBatteryConnect();
+  battPct = battHas ? PMU.getBatteryPercent() : -1;
+  if (battPct > 100) battPct = 100;
+  battChg = battHas && PMU.isCharging();
+}
+
+void drawBatteryIcon(Arduino_GFX *g, int x, int y, int pct, bool chg) {   // 30x14 at (x,y)
+  g->drawRoundRect(x, y, 28, 14, 3, C_WHITE);
+  g->fillRect(x + 28, y + 4, 3, 6, C_WHITE);
+  if (pct >= 0) {
+    uint16_t col = chg ? C_GREEN : pct <= 15 ? C_RED : pct <= 30 ? C_AMBER : C_WHITE;
+    int w = (24 * pct + 50) / 100;
+    if (w > 0) g->fillRoundRect(x + 2, y + 2, w, 10, 2, col);
   }
-  void onDisconnect(BLEServer* pServer) override {
-    bleConnected = false;
-    BLEDevice::startAdvertising();
-    bleAdvertising = true;
+}
+
+// ================= Home screen =================
+void drawPlayIcon(Arduino_GFX *g, int cx, int cy, int s, uint16_t col) {
+  g->fillTriangle(cx - s / 2, cy - s, cx - s / 2, cy + s, cx + s, cy, col);
+}
+
+void drawButton(int i) {
+  Btn &b = btns[i];
+  bool pr = (i == pressedBtn);
+  bool main = (i == 1);
+  uint16_t fill = pr ? C_ICE : main ? C_BLUE : C_CARD;
+  uint16_t ink = pr ? C_BG : C_WHITE;
+  cv->fillCircle(b.x, b.y, b.r, fill);
+  if (!main && !pr) cv->drawCircle(b.x, b.y, b.r, C_RING);
+  int cx = b.x, cy = b.y;
+  switch (b.key) {
+    case MEDIA_PLAY_PAUSE:   // play + pause glyph
+      drawPlayIcon(cv, cx - 12, cy, 14, ink);
+      cv->fillRect(cx + 10, cy - 14, 6, 28, ink);
+      cv->fillRect(cx + 20, cy - 14, 6, 28, ink);
+      break;
+    case MEDIA_NEXT:
+      cv->fillTriangle(cx - 14, cy - 12, cx - 14, cy + 12, cx + 2, cy, ink);
+      cv->fillTriangle(cx - 2, cy - 12, cx - 2, cy + 12, cx + 14, cy, ink);
+      cv->fillRect(cx + 14, cy - 12, 4, 24, ink);
+      break;
+    case MEDIA_PREV:
+      cv->fillTriangle(cx + 14, cy - 12, cx + 14, cy + 12, cx - 2, cy, ink);
+      cv->fillTriangle(cx + 2, cy - 12, cx + 2, cy + 12, cx - 14, cy, ink);
+      cv->fillRect(cx - 18, cy - 12, 4, 24, ink);
+      break;
+    case MEDIA_VOL_DOWN:
+      cv->fillRoundRect(cx - 12, cy - 2, 24, 5, 2, ink);
+      break;
+    case MEDIA_VOL_UP:
+      cv->fillRoundRect(cx - 12, cy - 2, 24, 5, 2, ink);
+      cv->fillRoundRect(cx - 2, cy - 12, 5, 24, 2, ink);
+      break;
   }
-};
-
-class OutputCallbacks : public BLECharacteristicCallbacks {
-  void onWrite(BLECharacteristic* characteristic) override {}
-};
-
-// ---------- UI ----------
-static const int CX = 233;
-static const int CY = 233;
-static const int SW = 466;
-static const int SH = 466;
-
-struct Btn {
-  int16_t x, y, w, h;
-  const char *label;
-  uint16_t color;
-  uint8_t key;
-};
-Btn buttons[5] = {
-  {  28, 260, 120, 90, "PREV", 0x2945, MEDIA_PREV },      // dark gray
-  { 173, 260, 120, 90, "PLAY", 0x03EF, MEDIA_PLAY_PAUSE }, // teal-ish
-  { 318, 260, 120, 90, "NEXT", 0x2945, MEDIA_NEXT },
-  {  63, 370, 150, 70, "VOL -", 0x2104, MEDIA_VOL_DOWN },
-  { 253, 370, 150, 70, "VOL +", 0x2104, MEDIA_VOL_UP },
-};
-
-String lastAction = "Ready";
-uint32_t lastActionMs = 0;
-uint32_t lastUiMs = 0;
-int lastBleDrawn = -1;
-int lastWifiDrawn = -1;
-
-void IRAM_ATTR onTouchInterrupt() { touchPending = true; }
-bool takeTouchInterrupt() {
-  noInterrupts();
-  bool p = touchPending;
-  touchPending = false;
-  interrupts();
-  return p;
 }
 
-void centerText(const char *s, int y, uint8_t size, uint16_t color) {
-  int w = (int)strlen(s) * 6 * size;
-  gfx->setTextSize(size);
-  gfx->setTextColor(color);
-  gfx->setCursor((SW - w) / 2, y);
-  gfx->print(s);
+void drawSpeaker(int cx, int cy, uint16_t col) {
+  cv->fillRect(cx - 12, cy - 6, 8, 12, col);
+  cv->fillTriangle(cx - 6, cy - 6, cx - 6, cy + 6, cx + 4, cy - 14, col);
+  cv->fillTriangle(cx - 6, cy + 6, cx + 4, cy + 14, cx + 4, cy - 14, col);
+  cv->fillRoundRect(cx + 9, cy - 6, 3, 12, 1, col);
+  cv->fillRoundRect(cx + 15, cy - 10, 3, 20, 1, col);
 }
 
-void drawRoundButton(const Btn &b, bool pressed) {
-  uint16_t fill = pressed ? gfx->color565(255, 255, 255) : b.color;
-  uint16_t border = gfx->color565(120, 200, 255);
-  gfx->fillRoundRect(b.x, b.y, b.w, b.h, 18, fill);
-  gfx->drawRoundRect(b.x, b.y, b.w, b.h, 18, border);
-  uint8_t size = 2;
-  int tw = (int)strlen(b.label) * 6 * size;
-  gfx->setTextSize(size);
-  gfx->setTextColor(pressed ? RGB565_BLACK : RGB565_WHITE);
-  gfx->setCursor(b.x + (b.w - tw) / 2, b.y + (b.h - 8 * size) / 2);
-  gfx->print(b.label);
-}
+void renderHome() {
+  cv->fillScreen(C_BG);
 
-void drawStatusBar() {
-  gfx->fillRect(0, 0, SW, 70, RGB565_BLACK);
-  centerText("HOLOWATCH", 10, 2, gfx->color565(120, 200, 255));
+  // thin ring around the edge
+  cv->drawCircle(CX, CY, 230, C_CARD);
+  cv->drawCircle(CX, CY, 229, C_CARD);
 
-  // BLE status
-  char bleBuf[40];
-  if (bleConnected) snprintf(bleBuf, sizeof(bleBuf), "Bluetooth: CONNECTED");
-  else snprintf(bleBuf, sizeof(bleBuf), "Bluetooth: pairing...");
-  centerText(bleBuf, 34, 2, bleConnected ? gfx->color565(80, 255, 140) : gfx->color565(255, 200, 80));
+  // ---- top status: BT  battery%  Wi-Fi ----
+  char buf[48];
+  if (battPct >= 0) snprintf(buf, sizeof(buf), "%d%%", battPct);
+  else snprintf(buf, sizeof(buf), "USB");
+  cv->setFont(u8g2_font_helvB14_tf);
+  int16_t x1, y1; uint16_t tw, th;
+  cv->getTextBounds(buf, 0, 0, &x1, &y1, &tw, &th);
+  int total = 31 + 8 + tw;
+  int sx = CX - total / 2;
+  drawBatteryIcon(cv, sx, 40, battHas ? battPct : -1, battChg);
+  cv->setTextColor(battChg ? C_GREEN : C_WHITE);
+  cv->setCursor(sx + 39 - x1, 53);
+  cv->print(buf);
 
-  // Wi-Fi/OTA small
-  centerText(otaStatus.c_str(), 54, 1, gfx->color565(160, 160, 160));
-}
+  // Bluetooth + Wi-Fi dots with labels
+  cv->fillCircle(CX - 96, 82, 5, bleConnected ? C_BLUE : C_OFF);
+  textC(cv, "BT", CX - 72, 87, u8g2_font_helvR10_tf, bleConnected ? C_ICE : C_MUTED);
+  cv->fillCircle(CX + 56, 82, 5, wifiReady ? C_GREEN : C_OFF);
+  textC(cv, "Wi-Fi", CX + 86, 87, u8g2_font_helvR10_tf, wifiReady ? C_ICE : C_MUTED);
 
-// ---------- Clock ----------
-const char *TIMEZONE = "CST6CDT,M3.2.0,M11.1.0";   // US Central
-int lastMinuteDrawn = -1;
-
-void drawClock() {
-  gfx->fillRect(34, 84, 398, 72, RGB565_BLACK);
+  // ---- clock ----
   struct tm t;
   if (getLocalTime(&t, 0)) {
-    char buf[24];
     int h = t.tm_hour % 12; if (h == 0) h = 12;
     snprintf(buf, sizeof(buf), "%d:%02d", h, t.tm_min);
-    centerText(buf, 88, 7, RGB565_WHITE);
-    strftime(buf, sizeof(buf), "%a %b %d", &t);
-    char line[40];
-    snprintf(line, sizeof(line), "%s  %s", t.tm_hour < 12 ? "AM" : "PM", buf);
-    centerText(line, 148, 1, gfx->color565(120, 200, 255));
+    textC(cv, buf, CX - 10, 170, u8g2_font_logisoso62_tn, C_WHITE);
+    cv->setFont(u8g2_font_logisoso62_tn);
+    cv->getTextBounds(buf, 0, 170, &x1, &y1, &tw, &th);
+    cv->setFont(u8g2_font_helvB14_tf);
+    cv->setTextColor(C_BLUE);
+    cv->setCursor(CX - 10 + tw / 2 + 6, 170);
+    cv->print(t.tm_hour < 12 ? "AM" : "PM");
+    strftime(buf, sizeof(buf), "%A, %B %d", &t);
+    textC(cv, buf, CX, 204, u8g2_font_helvR12_tf, C_MUTED);
     lastMinuteDrawn = t.tm_min;
   } else {
-    centerText("--:--", 88, 7, gfx->color565(90, 90, 90));
-    centerText(wifiReady ? "syncing time..." : "connect Wi-Fi for time", 148, 1, gfx->color565(160, 160, 160));
+    textC(cv, "--:--", CX, 170, u8g2_font_logisoso62_tn, C_OFF);
+    textC(cv, wifiReady ? "Syncing time..." : "Connect Wi-Fi for the time", CX, 204, u8g2_font_helvR12_tf, C_MUTED);
+    lastMinuteDrawn = -1;
+  }
+
+  // ---- status line ----
+  const char *status;
+  char sbuf[64];
+  if (actionText[0] && millis() < actionUntil) status = actionText;
+  else if (!bleConnected) status = "Pair on iPhone: Bluetooth > HoloWatch";
+  else if (!wifiReady) { snprintf(sbuf, sizeof(sbuf), "Wi-Fi: join HoloWatch-Setup  pw %s", apPass); status = sbuf; }
+  else status = "";
+  textC(cv, status, CX, 232, u8g2_font_helvR10_tf, C_ICE);
+
+  // ---- controls ----
+  for (int i = 0; i < 5; i++) drawButton(i);
+  drawSpeaker(CX - 4, 392, C_MUTED);
+
+  // ---- page dots ----
+  cv->fillRoundRect(CX - 16, 446, 18, 7, 3, C_ICE);
+  cv->fillCircle(CX + 12, 449, 3, C_OFF);
+
+  cv->flush();
+  homeDirty = false;
+}
+
+// ================= Galaxy (4-way hologram) =================
+// A detailed face-on spiral galaxy is painted once at startup into a texture.
+// Each frame it is rotated, tilted (squashed) and copied to the 4 sides of the screen.
+const int TEX = 192;                 // texture size
+uint8_t *tex = nullptr;              // RGB888, TEX*TEX*3 (PSRAM)
+const int T = 148;                   // tile size on screen
+uint16_t *tileA = nullptr;           // rendered tile (big-endian RGB565, PSRAM)
+uint16_t *tileOut = nullptr;         // rotated copy sent to the screen (internal DMA RAM)
+bool pointUp = false;
+uint32_t lastGalaxyFrame = 0;
+
+static uint32_t rngState = 0x12345678;
+static inline float frand() { rngState = rngState * 1664525u + 1013904223u; return (rngState >> 8) * (1.0f / 16777216.0f); }
+static inline float grand() { float u = fmaxf(frand(), 1e-6f), v = frand(); return sqrtf(-2.0f * logf(u)) * cosf(6.2831853f * v); }
+static inline float smooth(float a, float b, float x) { float t = fminf(1, fmaxf(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
+
+void splat(float *acc, float x, float y, float r, float g, float b) {   // bilinear add
+  int ix = (int)floorf(x), iy = (int)floorf(y);
+  float fx = x - ix, fy = y - iy;
+  float w[4] = { (1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy };
+  int px[4] = { ix, ix + 1, ix, ix + 1 }, py[4] = { iy, iy, iy + 1, iy + 1 };
+  for (int k = 0; k < 4; k++) {
+    if (px[k] < 0 || py[k] < 0 || px[k] >= TEX || py[k] >= TEX) continue;
+    float *p = acc + (py[k] * TEX + px[k]) * 3;
+    p[0] += r * w[k]; p[1] += g * w[k]; p[2] += b * w[k];
   }
 }
 
-void drawMainUi() {
-  gfx->fillScreen(RGB565_BLACK);
-  drawStatusBar();
-
-  // "Now playing" area (honest: no track metadata over BLE HID)
-  gfx->drawRoundRect(28, 80, 410, 110, 16, gfx->color565(60, 80, 120));
-  drawClock();
-  centerText(lastAction.c_str(), 164, 2, gfx->color565(120, 220, 255));
-
-  for (int i = 0; i < 5; i++) drawRoundButton(buttons[i], false);
-
-  centerText("Flick wrist: prev/next", 446, 1, gfx->color565(140, 140, 140));
-  lastBleDrawn = bleConnected ? 1 : 0;
-  lastWifiDrawn = wifiReady ? 1 : 0;
+void blob(float *acc, float x, float y, float sig, float r, float g, float b) {
+  int rad = (int)ceilf(sig * 3);
+  for (int dy = -rad; dy <= rad; dy++)
+    for (int dx = -rad; dx <= rad; dx++) {
+      int px = (int)x + dx, py = (int)y + dy;
+      if (px < 0 || py < 0 || px >= TEX || py >= TEX) continue;
+      float d2 = (px - x) * (px - x) + (py - y) * (py - y);
+      float k = expf(-d2 / (2 * sig * sig));
+      float *p = acc + (py * TEX + px) * 3;
+      p[0] += r * k; p[1] += g * k; p[2] += b * k;
+    }
 }
 
-void showAction(const char *msg) {
-  lastAction = msg;
-  lastActionMs = millis();
-  gfx->fillRect(60, 158, 346, 24, RGB565_BLACK);
-  centerText(lastAction.c_str(), 164, 2, gfx->color565(120, 220, 255));
+void buildGalaxyTexture() {
+  const float C = TEX / 2.0f, R = 88.0f;
+  const float WIND = 4.2f;          // how tightly the arms wind
+  float *acc = (float *)ps_malloc(TEX * TEX * 3 * sizeof(float));
+  tex = (uint8_t *)ps_malloc(TEX * TEX * 3);
+  if (!acc || !tex) { if (acc) free(acc); return; }
+
+  // smooth light: bulge, disc, arms
+  for (int y = 0; y < TEX; y++)
+    for (int x = 0; x < TEX; x++) {
+      float dx = x - C, dy = y - C;
+      float r = sqrtf(dx * dx + dy * dy) / R;
+      float th = atan2f(dy, dx);
+      float phi = th - logf(fmaxf(r, 0.04f)) * WIND;
+      float arm = powf(0.5f + 0.5f * cosf(2 * phi), 4);
+      float edge = 1 - smooth(0.82f, 1.02f, r);
+      float bulge = 1.7f * expf(-(r / 0.09f) * (r / 0.09f)) + 0.5f * expf(-r / 0.16f);
+      float disc = expf(-r / 0.34f) * edge * (0.08f + 0.6f * arm);
+      float mixb = smooth(0.1f, 0.6f, r);   // inner warm -> outer blue
+      float *p = acc + (y * TEX + x) * 3;
+      p[0] = bulge * 1.0f  + disc * (1.0f - 0.45f * mixb);
+      p[1] = bulge * 0.86f + disc * (0.85f - 0.1f * mixb);
+      p[2] = bulge * 0.62f + disc * (0.70f + 0.35f * mixb);
+    }
+
+  // stars: most on the arms, some scattered in the disc
+  for (int i = 0; i < 16000; i++) {
+    float r = -0.30f * logf(fmaxf(frand(), 1e-4f));
+    if (r > 0.98f || r < 0.03f) continue;
+    bool onArm = frand() < 0.72f;
+    float th = onArm ? logf(r) * WIND + (frand() < 0.5f ? 0 : 3.14159f) + grand() * 0.32f * (0.6f + r)
+                     : frand() * 6.2831853f;
+    float x = C + cosf(th) * r * R, y = C + sinf(th) * r * R;
+    float b = 0.10f + powf(frand(), 7) * 2.6f;
+    float cr, cg, cb;
+    if (onArm && frand() < 0.75f) { cr = 0.72f; cg = 0.84f; cb = 1.0f; }   // young blue-white
+    else { cr = 1.0f; cg = 0.86f; cb = 0.66f; }                              // older yellow
+    splat(acc, x, y, cr * b, cg * b, cb * b);
+    if (b > 1.3f) blob(acc, x, y, 0.9f, cr * 0.25f, cg * 0.25f, cb * 0.25f);
+  }
+
+  // pink star-forming knots along the arms
+  for (int i = 0; i < 70; i++) {
+    float r = 0.22f + frand() * 0.62f;
+    float th = logf(r) * WIND + (i & 1 ? 3.14159f : 0) + grand() * 0.18f;
+    blob(acc, C + cosf(th) * r * R, C + sinf(th) * r * R, 1.1f, 0.55f, 0.16f, 0.32f);
+  }
+
+  // dust lanes on the inner edge of each arm
+  for (int y = 0; y < TEX; y++)
+    for (int x = 0; x < TEX; x++) {
+      float dx = x - C, dy = y - C;
+      float r = sqrtf(dx * dx + dy * dy) / R;
+      float th = atan2f(dy, dx);
+      float phi = th - logf(fmaxf(r, 0.04f)) * WIND;
+      float dust = powf(0.5f + 0.5f * cosf(2 * phi + 0.75f), 10) * smooth(0.07f, 0.2f, r) * (1 - smooth(0.7f, 1.0f, r));
+      float k = 1 - 0.7f * dust;
+      float *p = acc + (y * TEX + x) * 3;
+      for (int c = 0; c < 3; c++) {
+        float v = 1 - expf(-1.5f * p[c] * k);    // tone map
+        tex[(y * TEX + x) * 3 + c] = (uint8_t)(fminf(1, v) * 255);
+      }
+    }
+  free(acc);
 }
 
-void flashButton(int idx) {
-  if (idx < 0 || idx >= 5) return;
-  drawRoundButton(buttons[idx], true);
-  delay(80);
-  drawRoundButton(buttons[idx], false);
+// Render one tile: rotated by `ang`, tilted so the disc is squashed to `squash` along y.
+void renderGalaxyTile(float ang, float squash) {
+  const float galR = 70.0f;                    // galaxy radius on screen (px)
+  const float s = 88.0f / galR;                // texture px per screen px
+  const float ca = cosf(ang) * s, sa = sinf(ang) * s;
+  const int c = T / 2;
+  const int32_t TC = (TEX / 2) << 16;
+  for (int y = 0; y < T; y++) {
+    float vy = (y - c + 0.5f) / squash;
+    for (int x = 0; x < T; x++) {
+      float ux = x - c + 0.5f;
+      uint32_t rr = 0, gg = 0, bb = 0;
+      // 2 taps spread along the squashed axis (reduces shimmer)
+      for (int tap = 0; tap < 2; tap++) {
+        float v = vy + (tap ? 0.25f : -0.25f) / squash;
+        int32_t sx = (int32_t)((ux * ca - v * sa) * 65536.0f) + TC;
+        int32_t sy = (int32_t)((ux * sa + v * ca) * 65536.0f) + TC;
+        int ix = sx >> 16, iy = sy >> 16;
+        if (ix < 0 || iy < 0 || ix >= TEX - 1 || iy >= TEX - 1) continue;
+        uint32_t fx = (sx >> 8) & 255, fy = (sy >> 8) & 255;
+        const uint8_t *p00 = tex + (iy * TEX + ix) * 3;
+        const uint8_t *p10 = p00 + 3, *p01 = p00 + TEX * 3, *p11 = p01 + 3;
+        uint32_t w00 = (256 - fx) * (256 - fy), w10 = fx * (256 - fy), w01 = (256 - fx) * fy, w11 = fx * fy;
+        rr += p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+        gg += p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+        bb += p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+      }
+      uint8_t r8 = rr >> 17, g8 = gg >> 17, b8 = bb >> 17;
+      uint16_t px = ((r8 & 0xF8) << 8) | ((g8 & 0xFC) << 3) | (b8 >> 3);
+      tileA[y * T + x] = (px >> 8) | (px << 8);   // big-endian for the panel
+    }
+  }
 }
+
+// side: 0 bottom, 1 left, 2 top, 3 right. The tilt (squashed axis) always points at the center.
+void blitTile(int side) {
+  int dist = pointUp ? 152 : 112;
+  for (int y = 0; y < T; y++)
+    for (int x = 0; x < T; x++) {
+      int sx, sy;
+      switch (side) {
+        case 0: sx = x;         sy = y;         break;
+        case 1: sx = y;         sy = T - 1 - x; break;
+        case 2: sx = T - 1 - x; sy = T - 1 - y; break;
+        default: sx = T - 1 - y; sy = x;        break;
+      }
+      tileOut[y * T + x] = tileA[sy * T + sx];
+    }
+  int ox = CX - T / 2, oy = CY - T / 2;
+  if (side == 0) oy += dist; else if (side == 2) oy -= dist;
+  else if (side == 1) ox -= dist; else ox += dist;
+  panel->draw16bitBeRGBBitmap(ox, oy, tileOut, T, T);
+}
+
+void enterGalaxy() {
+  page = 1;
+  panel->fillScreen(0x0000);
+  lastGalaxyFrame = 0;
+}
+
+void galaxyFrame() {
+  if (!tex || !tileA || !tileOut) return;
+  if (millis() - lastGalaxyFrame < 33) return;   // ~30 fps
+  lastGalaxyFrame = millis();
+  float ang = millis() / 1000.0f * 0.45f;
+  renderGalaxyTile(ang, 0.42f);
+  for (int s = 0; s < 4; s++) blitTile(s);
+}
+
+// ================= Actions =================
+uint8_t pendingRelease = 0;
+uint32_t releaseAt = 0;
 
 void sendMediaKey(uint8_t key) {
   if (!bleConnected || !inputMedia) {
-    showAction("Not connected (pair BT)");
+    snprintf(actionText, sizeof(actionText), "Not connected - pair HoloWatch on iPhone");
+    actionUntil = millis() + 2500;
     return;
   }
   uint8_t report[1] = { key };
   inputMedia->setValue(report, 1);
   inputMedia->notify();
-  delay(30);
-  uint8_t release[1] = { 0x00 };
-  inputMedia->setValue(release, 1);
-  inputMedia->notify();
+  pendingRelease = 1;
+  releaseAt = millis() + 25;
 }
 
-void handleAction(uint8_t key, const char *name, int btnIdx) {
-  showAction(name);
-  flashButton(btnIdx);
-  sendMediaKey(key);
-}
-
-// ---------- OTA ----------
-void checkForUpdate() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  otaStatus = "WiFi: checking update...";
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setTimeout(8000);
-  if (!http.begin(client, VERSION_URL)) { otaStatus = "WiFi: update check failed"; return; }
-  int code = http.GET();
-  if (code != 200) { http.end(); otaStatus = "WiFi: connected"; return; }
-  int latest = http.getString().toInt();
-  http.end();
-  if (latest <= FW_VERSION) { otaStatus = "WiFi: up to date"; return; }
-
-  char buf[32];
-  snprintf(buf, sizeof(buf), "v%d -> v%d", FW_VERSION, latest);
-  gfx->fillScreen(RGB565_BLACK);
-  centerText("Updating firmware", 180, 2, RGB565_WHITE);
-  centerText(buf, 220, 2, gfx->color565(120, 200, 255));
-  centerText("Do not unplug", 260, 2, RGB565_DARKGREY);
-
-  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  httpUpdate.rebootOnUpdate(true);
-  httpUpdate.onProgress([](int cur, int total){
-    if (total <= 0) return;
-    int w=300,h=16,x=(SW-w)/2,y=320;
-    gfx->drawRoundRect(x,y,w,h,6,RGB565_WHITE);
-    int fill = (int)((long)(w-6)*cur/total);
-    gfx->fillRoundRect(x+3,y+3,fill,h-6,4,gfx->color565(120,200,255));
-  });
-  t_httpUpdate_return r = httpUpdate.update(client, FIRMWARE_URL);
-  if (r == HTTP_UPDATE_FAILED) {
-    otaStatus = "WiFi: update failed";
-    drawMainUi();
+void doButton(int i) {
+  sendMediaKey(btns[i].key);
+  if (bleConnected) {
+    snprintf(actionText, sizeof(actionText), "%s", btns[i].name);
+    actionUntil = millis() + 1200;
   }
+  homeDirty = true;
 }
 
-// ---------- BLE setup ----------
-void setupBle() {
-  BLEDevice::init("HoloWatch");
-  BLEServer *pServer = BLEDevice::createServer();
-  pServer->setCallbacks(new BleCallbacks());
-
-  hid = new BLEHIDDevice(pServer);
-  inputMedia = hid->inputReport(REPORT_ID_MEDIA);
-  inputMedia->setCallbacks(new OutputCallbacks());
-
-  hid->manufacturer()->setValue("Nova");
-  hid->pnp(0x02, 0xe502, 0xa111, 0x0210);
-  hid->hidInfo(0x00, 0x01);
-
-  BLESecurity *pSecurity = new BLESecurity();
-  pSecurity->setAuthenticationMode(ESP_LE_AUTH_BOND);
-
-  hid->reportMap((uint8_t*)reportMap, sizeof(reportMap));
-  hid->startServices();
-
-  BLEAdvertising *pAdvertising = pServer->getAdvertising();
-  pAdvertising->setAppearance(HID_KEYBOARD);
-  pAdvertising->addServiceUUID(hid->hidService()->getUUID());
-  pAdvertising->setScanResponse(true);
-  pAdvertising->start();
-  bleAdvertising = true;
-}
-
-// ---------- Touch ----------
-int hitButton(int16_t x, int16_t y) {
+int hitButton(int x, int y) {
   for (int i = 0; i < 5; i++) {
-    Btn &b = buttons[i];
-    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return i;
+    int dx = x - btns[i].x, dy = y - btns[i].y, r = btns[i].r + 10;
+    if (dx * dx + dy * dy <= r * r) return i;
   }
   return -1;
 }
 
-void handleTouch() {
-  if (!touchReady) return;
-  if (!takeTouchInterrupt()) return;
-  int16_t x[2] = {0,0}, y[2] = {0,0};
-  uint8_t n = touch.getPoint(x, y, 1);
-  if (n < 1) return;
-  int16_t tx = x[0];
-  int16_t ty = y[0];
-  // clamp to screen
-  if (tx < 0) tx = 0; if (tx >= SW) tx = SW-1;
-  if (ty < 0) ty = 0; if (ty >= SH) ty = SH-1;
+// ================= Touch: taps + swipes =================
+bool tDown = false;
+int16_t tsx, tsy, tlx, tly;
+uint32_t tStart = 0, tLastSeen = 0, lastPoll = 0;
 
-  int idx = hitButton(tx, ty);
-  if (idx < 0) return;
-  Btn &b = buttons[idx];
-  handleAction(b.key, b.label, idx);
-  delay(150); // simple debounce
+void pollTouch() {
+  if (!touchReady || millis() - lastPoll < 12) return;
+  lastPoll = millis();
+  int16_t x[1], y[1];
+  uint8_t n = touch.getPoint(x, y, 1);
+  if (n > 0) {
+    tLastSeen = millis();
+    if (!tDown) {
+      tDown = true; tsx = tlx = x[0]; tsy = tly = y[0]; tStart = millis();
+      if (page == 0) { pressedBtn = hitButton(tsx, tsy); if (pressedBtn >= 0) homeDirty = true; }
+    } else { tlx = x[0]; tly = y[0]; }
+    // finger slid far: it's a swipe, drop the highlight
+    if (pressedBtn >= 0 && (abs(tlx - tsx) > 40 || abs(tly - tsy) > 40)) { pressedBtn = -1; homeDirty = true; }
+    return;
+  }
+  if (tDown && millis() - tLastSeen > 40) {   // released
+    tDown = false;
+    int dx = tlx - tsx, dy = tly - tsy;
+    if (abs(dx) > 70 && abs(dx) > abs(dy)) {            // swipe
+      if (dx < 0 && page == 0) enterGalaxy();
+      else if (dx > 0 && page == 1) { page = 0; homeDirty = true; }
+    } else if (abs(dx) < 30 && abs(dy) < 30) {          // tap
+      if (page == 0 && pressedBtn >= 0) doButton(pressedBtn);
+      else if (page == 1) { pointUp = !pointUp; panel->fillScreen(0x0000); }
+    }
+    if (pressedBtn >= 0) { pressedBtn = -1; homeDirty = true; }
+  }
 }
 
-// ---------- Gesture (IMU) ----------
+// Wrist flick = next / previous (home screen only)
 float lastAx = 0;
 uint32_t lastGestureMs = 0;
-const uint32_t GESTURE_COOLDOWN_MS = 800;
-
 void handleGesture() {
-  if (!imuReady) return;
-  if (!qmi.getDataReady()) return;
+  if (!imuReady || page != 0 || !qmi.getDataReady()) return;
   IMUdata acc;
   if (!qmi.getAccelerometer(acc.x, acc.y, acc.z)) return;
   float ax = acc.x;
-  // simple wrist flick detection on X axis
   uint32_t now = millis();
-  if (now - lastGestureMs < GESTURE_COOLDOWN_MS) { lastAx = ax; return; }
-  float delta = ax - lastAx;
-  if (delta > 1.2f && fabsf(ax) > 0.8f) {
-    lastGestureMs = now;
-    handleAction(MEDIA_NEXT, "Gesture: NEXT", 2);
-  } else if (delta < -1.2f && fabsf(ax) > 0.8f) {
-    lastGestureMs = now;
-    handleAction(MEDIA_PREV, "Gesture: PREV", 0);
+  if (now - lastGestureMs > 800) {
+    float d = ax - lastAx;
+    if (d > 1.2f && fabsf(ax) > 0.8f) { lastGestureMs = now; doButton(2); }
+    else if (d < -1.2f && fabsf(ax) > 0.8f) { lastGestureMs = now; doButton(0); }
   }
   lastAx = ax;
 }
 
-// ---------- Setup / loop ----------
+// ================= Network task (core 0) =================
+void showUpdateScreen(const char *line) {
+  panel->fillScreen(0x0000);
+  textC(panel, "Updating", CX, 200, u8g2_font_helvB18_tf, C_ICE);
+  textC(panel, line, CX, 236, u8g2_font_helvR12_tf, C_MUTED);
+  textC(panel, "Don't unplug", CX, 300, u8g2_font_helvR10_tf, C_MUTED);
+}
+
+void checkForUpdate() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  WiFiClientSecure client;
+  client.setInsecure();   // prototype: skips certificate check (tighten before selling)
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(8000);
+  if (!http.begin(client, VERSION_URL)) return;
+  if (http.GET() != 200) { http.end(); return; }
+  int latest = http.getString().toInt();
+  http.end();
+  if (latest <= FW_VERSION) return;
+
+  updating = true;
+  for (int i = 0; i < 100 && !loopPaused; i++) vTaskDelay(pdMS_TO_TICKS(10));
+  panel->setBrightness(200);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "v%d -> v%d", FW_VERSION, latest);
+  showUpdateScreen(buf);
+  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(true);
+  httpUpdate.onProgress([](int cur, int total) {
+    if (total <= 0) return;
+    int w = 300, x = (SW - w) / 2, y = 256;
+    panel->drawRoundRect(x, y, w, 14, 7, C_CARD);
+    panel->fillRoundRect(x + 2, y + 2, (int)((long)(w - 4) * cur / total), 10, 5, C_BLUE);
+  });
+  if (httpUpdate.update(client, FIRMWARE_URL) == HTTP_UPDATE_FAILED) {
+    showUpdateScreen("Update failed - will retry");
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    if (page == 1) panel->fillScreen(0x0000);
+    homeDirty = true;
+    updating = false;
+  }
+}
+
+void netTask(void *) {
+  WiFi.mode(WIFI_STA);
+  wm.setConfigPortalBlocking(false);
+  wm.setConfigPortalTimeout(0);       // keep the setup hotspot up until Wi-Fi is set
+  wm.setConnectTimeout(10);
+  wm.autoConnect("HoloWatch-Setup", apPass);
+  uint32_t lastCheck = 0;
+  bool timeStarted = false;
+  for (;;) {
+    if (!wifiReady) {
+      wm.process();
+      if (WiFi.status() == WL_CONNECTED) {
+        wifiReady = true;
+        homeDirty = true;
+        lastCheck = millis() - CHECK_EVERY_MS + 3000;
+      }
+    } else {
+      if (!timeStarted) { configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov"); timeStarted = true; }
+      if (WiFi.status() != WL_CONNECTED && wifiReady) { /* stays "ready"; WiFi reconnects on its own */ }
+      if (millis() - lastCheck > CHECK_EVERY_MS) { lastCheck = millis(); checkForUpdate(); }
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
+// ================= BLE =================
+void setupBle() {
+  BLEDevice::init("HoloWatch");
+  BLEServer *server = BLEDevice::createServer();
+  server->setCallbacks(new BleCallbacks());
+  hid = new BLEHIDDevice(server);
+  inputMedia = hid->inputReport(REPORT_ID_MEDIA);
+  hid->manufacturer()->setValue("Nova");
+  hid->pnp(0x02, 0xe502, 0xa111, 0x0210);
+  hid->hidInfo(0x00, 0x01);
+  BLESecurity *sec = new BLESecurity();
+  sec->setAuthenticationMode(ESP_LE_AUTH_BOND);
+  hid->reportMap((uint8_t *)reportMap, sizeof(reportMap));
+  hid->startServices();
+  BLEAdvertising *adv = server->getAdvertising();
+  adv->setAppearance(HID_KEYBOARD);
+  adv->addServiceUUID(hid->hidService()->getUUID());
+  adv->setScanResponse(true);
+  adv->start();
+}
+
+// ================= Setup / loop =================
 void setup() {
   Serial.begin(115200);
   Wire.begin(IIC_SDA, IIC_SCL);
 
-  if (!gfx->begin()) Serial.println("gfx->begin() failed!");
-  gfx->fillScreen(RGB565_BLACK);
-  gfx->setBrightness(255);
+  if (!panel->begin()) Serial.println("display begin failed");
+  panel->fillScreen(0x0000);
+  panel->setBrightness(255);
 
-  // PMU / power button
+  C_BG = 0x0000;
+  C_WHITE = panel->color565(255, 255, 255);
+  C_BLUE  = panel->color565(43, 127, 255);
+  C_ICE   = panel->color565(170, 212, 255);
+  C_MUTED = panel->color565(125, 139, 166);
+  C_CARD  = panel->color565(16, 26, 50);
+  C_RING  = panel->color565(45, 70, 120);
+  C_GREEN = panel->color565(61, 220, 132);
+  C_AMBER = panel->color565(255, 190, 70);
+  C_RED   = panel->color565(255, 80, 80);
+  C_OFF   = panel->color565(48, 56, 78);
+
+  textC(panel, "HoloWatch", CX, 230, u8g2_font_helvB18_tf, C_ICE);
+
   pmuReady = PMU.begin(Wire, AXP2101_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (pmuReady) {
     PMU.disableTSPinMeasure();
@@ -395,120 +641,98 @@ void setup() {
     PMU.enableDC4(); PMU.enableDC5();
     PMU.enableALDO1(); PMU.enableALDO2(); PMU.enableALDO3(); PMU.enableALDO4();
     PMU.enableBLDO1(); PMU.enableBLDO2();
+    PMU.enableBattDetection();
+    PMU.enableBattVoltageMeasure();
+    PMU.enableVbusVoltageMeasure();
+    PMU.enableSystemVoltageMeasure();
+    PMU.enableGauge();
     PMU.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
     PMU.clearIrqStatus();
     PMU.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ);
   }
 
-  // IMU
   imuReady = qmi.begin(Wire, QMI8658_L_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (imuReady) {
     qmi.configAccelerometer(SensorQMI8658::ACC_RANGE_4G, SensorQMI8658::ACC_ODR_125Hz, SensorQMI8658::LPF_MODE_0);
     qmi.enableAccelerometer();
-  } else {
-    Serial.println("QMI8658 not found");
   }
 
-  // Touch
   pinMode(TP_RESET, OUTPUT);
-  digitalWrite(TP_RESET, LOW);
-  delay(30);
-  digitalWrite(TP_RESET, HIGH);
-  delay(50);
+  digitalWrite(TP_RESET, LOW);  delay(30);
+  digitalWrite(TP_RESET, HIGH); delay(50);
   touch.setPins(TP_RESET, TP_INT);
   touchReady = touch.begin(Wire, CST92XX_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (touchReady) {
     touch.setMaxCoordinates(LCD_WIDTH, LCD_HEIGHT);
-    touch.setMirrorXY(true, true); // match Waveshare panel orientation
-    pinMode(TP_INT, INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(TP_INT), onTouchInterrupt, FALLING);
-  } else {
-    Serial.println("Touch not found");
+    touch.setMirrorXY(true, true);
   }
+  Wire.setClock(400000);
 
-  drawMainUi();
-  showAction("Starting BLE...");
+  cv = new Arduino_Canvas(SW, SH, panel);
+  cv->begin(GFX_SKIP_OUTPUT_BEGIN);
 
-  // BLE (works without Wi-Fi)
-  setupBle();
-  showAction("BLE ready - pair 'HoloWatch'");
+  // galaxy buffers + texture (painted once, ~0.3s)
+  tileA = (uint16_t *)ps_malloc(T * T * 2);
+  tileOut = (uint16_t *)heap_caps_malloc(T * T * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  if (!tileOut) tileOut = (uint16_t *)ps_malloc(T * T * 2);
+  buildGalaxyTexture();
 
-  // Wi-Fi for OTA only (non-blocking; no captive portal blocking the controller UI)
   uint64_t mac = ESP.getEfuseMac();
   snprintf(apPass, sizeof(apPass), "%08lu", (unsigned long)(10000000UL + (uint32_t)(mac % 90000000ULL)));
-  WiFi.mode(WIFI_STA);
-  wm.setConfigPortalBlocking(false);
-  wm.setConfigPortalTimeout(180);
-  wm.setConnectTimeout(10);
-  // Try saved Wi-Fi; if none, start config portal in background but keep UI usable.
-  if (wm.autoConnect("HoloWatch-Setup", apPass)) {
-    wifiReady = true;
-    configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov");
-    otaStatus = "WiFi: connected (OTA on)";
-  } else {
-    wifiReady = false;
-    otaStatus = String("WiFi setup: HoloWatch-Setup pw: ") + apPass;
-  }
 
-  drawMainUi();
-  if (wifiReady) checkForUpdate();
-  lastCheck = millis();
+  setupBle();
+  readBattery();
+  lastBattRead = millis();
+  xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
+  homeDirty = true;
 }
 
 void loop() {
-  // PWR button: short press toggles screen, long press (4s) is hardware power off
-  if (pmuReady) {
+  if (updating) { loopPaused = true; delay(20); return; }
+  loopPaused = false;
+
+  // release the media key shortly after pressing it
+  if (pendingRelease && millis() >= releaseAt) {
+    pendingRelease = 0;
+    uint8_t rel[1] = { 0 };
+    if (inputMedia) { inputMedia->setValue(rel, 1); inputMedia->notify(); }
+  }
+
+  // PWR button (checked 10x per second)
+  static uint32_t lastPmu = 0;
+  if (pmuReady && millis() - lastPmu > 100) {
+    lastPmu = millis();
     PMU.getIrqStatus();
     if (PMU.isPekeyShortPressIrq()) {
       displayOn = !displayOn;
-      gfx->setBrightness(displayOn ? 255 : 0);
-      if (displayOn) drawMainUi();
-      PMU.clearIrqStatus();
-    } else {
-      PMU.clearIrqStatus();
+      panel->setBrightness(displayOn ? 255 : 0);
+      if (displayOn) { if (page == 0) homeDirty = true; else panel->fillScreen(0x0000); }
     }
+    PMU.clearIrqStatus();
   }
 
-  wm.process(); // non-blocking WiFiManager portal/connection handling
-  if (!wifiReady && WiFi.status() == WL_CONNECTED) {
-    wifiReady = true;
-    configTzTime(TIMEZONE, "pool.ntp.org", "time.nist.gov");
-    otaStatus = "WiFi: connected (OTA on)";
-    drawMainUi();
-    checkForUpdate();
-    lastCheck = millis();
-  }
+  if (!displayOn) { delay(30); return; }
 
-  if (wifiReady && (millis() - lastCheck > CHECK_EVERY_MS)) {
-    lastCheck = millis();
-    checkForUpdate();
-    if (displayOn) drawMainUi();
-  }
+  pollTouch();
 
-  if (displayOn) {
-    handleTouch();
+  if (page == 0) {
     handleGesture();
-
-    // refresh status bar occasionally (BLE/WiFi changes)
-    if (millis() - lastUiMs > 1000) {
-      lastUiMs = millis();
-      struct tm t;
-      bool have = getLocalTime(&t, 0);
-      if ((have && t.tm_min != lastMinuteDrawn) || (!have && lastMinuteDrawn != -1)) drawClock();
-      int b = bleConnected ? 1 : 0;
-      int w = wifiReady ? 1 : 0;
-      if (b != lastBleDrawn || w != lastWifiDrawn) {
-        drawStatusBar();
-        // redraw info area action
-        gfx->fillRect(60, 158, 346, 24, RGB565_BLACK);
-        centerText(lastAction.c_str(), 164, 2, gfx->color565(120, 220, 255));
-        lastBleDrawn = b;
-        lastWifiDrawn = w;
-      }
+    // battery every 5 s, clock once a minute, status changes right away
+    if (millis() - lastBattRead > 5000) {
+      lastBattRead = millis();
+      int p = battPct; bool c = battChg;
+      readBattery();
+      if (p != battPct || c != battChg) homeDirty = true;
     }
+    struct tm t;
+    bool have = getLocalTime(&t, 0);
+    if ((have && t.tm_min != lastMinuteDrawn) || (!have && lastMinuteDrawn != -1)) homeDirty = true;
+    if (bleConnected != lastBle || wifiReady != lastWifi) { lastBle = bleConnected; lastWifi = wifiReady; homeDirty = true; }
+    if (actionUntil && millis() > actionUntil) { actionUntil = 0; actionText[0] = 0; homeDirty = true; }
+    if (homeDirty) renderHome();
+    delay(2);
   } else {
-    delay(30);
+    galaxyFrame();
+    delay(1);
   }
-
-  delay(10);
 }
