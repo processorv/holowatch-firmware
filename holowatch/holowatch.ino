@@ -26,12 +26,12 @@
 #include <BLEHIDDevice.h>
 #include <HIDTypes.h>
 
+#include <U8g2lib.h>          // fonts; must come before Arduino_GFX so it turns on font support
 #include "Arduino_GFX_Library.h"
 #include "pin_config.h"      // must come before XPowersLib (defines the PMU chip)
 #include "XPowersLib.h"
 #include "SensorQMI8658.hpp"
 #include "TouchDrvCSTXXX.hpp"
-#include "fonts.h"
 #include "version.h"
 
 // ---------- Update source ----------
@@ -301,7 +301,7 @@ void blob(float *acc, float x, float y, float sig, float r, float g, float b) {
 
 void buildGalaxyTexture() {
   const float C = TEX / 2.0f, R = 88.0f;
-  const float WIND = 4.2f;          // how tightly the arms wind
+  const float WIND = 3.3f;          // how tightly the arms wind
   float *acc = (float *)ps_malloc(TEX * TEX * 3 * sizeof(float));
   tex = (uint8_t *)ps_malloc(TEX * TEX * 3);
   if (!acc || !tex) { if (acc) free(acc); return; }
@@ -316,7 +316,7 @@ void buildGalaxyTexture() {
       float arm = powf(0.5f + 0.5f * cosf(2 * phi), 4);
       float edge = 1 - smooth(0.82f, 1.02f, r);
       float bulge = 1.7f * expf(-(r / 0.09f) * (r / 0.09f)) + 0.5f * expf(-r / 0.16f);
-      float disc = expf(-r / 0.34f) * edge * (0.08f + 0.6f * arm);
+      float disc = 1.6f * expf(-r / 0.36f) * edge * (0.08f + 0.6f * arm);
       float mixb = smooth(0.1f, 0.6f, r);   // inner warm -> outer blue
       float *p = acc + (y * TEX + x) * 3;
       p[0] = bulge * 1.0f  + disc * (1.0f - 0.45f * mixb);
@@ -325,7 +325,7 @@ void buildGalaxyTexture() {
     }
 
   // stars: most on the arms, some scattered in the disc
-  for (int i = 0; i < 16000; i++) {
+  for (int i = 0; i < 22000; i++) {
     float r = -0.30f * logf(fmaxf(frand(), 1e-4f));
     if (r > 0.98f || r < 0.03f) continue;
     bool onArm = frand() < 0.72f;
@@ -367,7 +367,7 @@ void buildGalaxyTexture() {
 
 // Render one tile: rotated by `ang`, tilted so the disc is squashed to `squash` along y.
 void renderGalaxyTile(float ang, float squash) {
-  const float galR = 70.0f;                    // galaxy radius on screen (px)
+  const float galR = 72.0f;                    // galaxy radius on screen (px)
   const float s = 88.0f / galR;                // texture px per screen px
   const float ca = cosf(ang) * s, sa = sinf(ang) * s;
   const int c = T / 2;
