@@ -315,7 +315,7 @@ void buildGalaxyTexture() {
       float phi = th - logf(fmaxf(r, 0.04f)) * WIND;
       float arm = powf(0.5f + 0.5f * cosf(2 * phi), 4);
       float edge = 1 - smooth(0.82f, 1.02f, r);
-      float bulge = 1.7f * expf(-(r / 0.09f) * (r / 0.09f)) + 0.5f * expf(-r / 0.16f);
+      float bulge = 0.9f * expf(-(r / 0.08f) * (r / 0.08f)) + 0.25f * expf(-r / 0.14f);
       float disc = 1.6f * expf(-r / 0.36f) * edge * (0.08f + 0.6f * arm);
       float mixb = smooth(0.1f, 0.6f, r);   // inner warm -> outer blue
       float *p = acc + (y * TEX + x) * 3;
@@ -358,7 +358,7 @@ void buildGalaxyTexture() {
       float k = 1 - 0.7f * dust;
       float *p = acc + (y * TEX + x) * 3;
       for (int c = 0; c < 3; c++) {
-        float v = 1 - expf(-2.4f * p[c] * k);    // tone map (bright: the plexiglass only reflects a little light)
+        float v = 1 - expf(-1.9f * p[c] * k);    // tone map (bright: the plexiglass only reflects a little light)
         tex[(y * TEX + x) * 3 + c] = (uint8_t)(fminf(1, v) * 255);
       }
     }
@@ -401,8 +401,9 @@ void renderGalaxyTile(float ang, float squash) {
 
 // side: 0 bottom, 1 left, 2 top, 3 right. The squashed axis always points at the center.
 // Farther from the center = the galaxy floats higher inside a point-down pyramid.
+// 188 puts it near the screen edge: as high as this 1.75" screen allows.
 void blitTile(int side) {
-  int dist = pointUp ? 150 : 138;
+  int dist = pointUp ? 150 : 188;
   int w, h;
   if (side == 0 || side == 2) { w = TW; h = TH; } else { w = TH; h = TW; }
   for (int y = 0; y < h; y++)
