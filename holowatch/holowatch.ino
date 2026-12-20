@@ -263,7 +263,7 @@ void renderHome() {
 // Each frame it is rotated, tilted (squashed) and copied to the 4 sides of the screen.
 const int TEX = 192;                 // texture size
 uint8_t *tex = nullptr;              // RGB888, TEX*TEX*3 (PSRAM)
-const int T = 148;                   // tile size on screen
+const int TW = 188, TH = 92;         // tile size on screen (wide x short)
 uint16_t *tileA = nullptr;           // rendered tile (big-endian RGB565, PSRAM)
 uint16_t *tileOut = nullptr;         // rotated copy sent to the screen (internal DMA RAM)
 bool pointUp = false;
@@ -358,27 +358,27 @@ void buildGalaxyTexture() {
       float k = 1 - 0.7f * dust;
       float *p = acc + (y * TEX + x) * 3;
       for (int c = 0; c < 3; c++) {
-        float v = 1 - expf(-1.5f * p[c] * k);    // tone map
+        float v = 1 - expf(-2.4f * p[c] * k);    // tone map (bright: the plexiglass only reflects a little light)
         tex[(y * TEX + x) * 3 + c] = (uint8_t)(fminf(1, v) * 255);
       }
     }
   free(acc);
 }
 
+// Tile is wide along the pyramid face (TW) and short toward the center (TH),
+// so each galaxy can be big without the 4 copies overlapping.
 // Render one tile: rotated by `ang`, tilted so the disc is squashed to `squash` along y.
 void renderGalaxyTile(float ang, float squash) {
-  const float galR = 72.0f;                    // galaxy radius on screen (px)
+  const float galR = 90.0f;                    // galaxy radius on screen (px)
   const float s = 88.0f / galR;                // texture px per screen px
   const float ca = cosf(ang) * s, sa = sinf(ang) * s;
-  const int c = T / 2;
   const int32_t TC = (TEX / 2) << 16;
-  for (int y = 0; y < T; y++) {
-    float vy = (y - c + 0.5f) / squash;
-    for (int x = 0; x < T; x++) {
-      float ux = x - c + 0.5f;
+  for (int y = 0; y < TH; y++) {
+    float vy = (y - TH / 2 + 0.5f) / squash;
+    for (int x = 0; x < TW; x++) {
+      float ux = x - TW / 2 + 0.5f;
       uint32_t rr = 0, gg = 0, bb = 0;
-      // 2 taps spread along the squashed axis (reduces shimmer)
-      for (int tap = 0; tap < 2; tap++) {
+      for (int tap = 0; tap < 2; tap++) {      // 2 taps along the squashed axis (less shimmer)
         float v = vy + (tap ? 0.25f : -0.25f) / squash;
         int32_t sx = (int32_t)((ux * ca - v * sa) * 65536.0f) + TC;
         int32_t sy = (int32_t)((ux * sa + v * ca) * 65536.0f) + TC;
@@ -392,31 +392,34 @@ void renderGalaxyTile(float ang, float squash) {
         gg += p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
         bb += p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
       }
-      uint8_t r8 = rr >> 17, g8 = gg >> 17, b8 = bb >> 17;
+      uint32_t r8 = rr >> 17, g8 = gg >> 17, b8 = bb >> 17;
       uint16_t px = ((r8 & 0xF8) << 8) | ((g8 & 0xFC) << 3) | (b8 >> 3);
-      tileA[y * T + x] = (px >> 8) | (px << 8);   // big-endian for the panel
+      tileA[y * TW + x] = (px >> 8) | (px << 8);   // big-endian for the panel
     }
   }
 }
 
-// side: 0 bottom, 1 left, 2 top, 3 right. The tilt (squashed axis) always points at the center.
+// side: 0 bottom, 1 left, 2 top, 3 right. The squashed axis always points at the center.
+// Farther from the center = the galaxy floats higher inside a point-down pyramid.
 void blitTile(int side) {
-  int dist = pointUp ? 152 : 112;
-  for (int y = 0; y < T; y++)
-    for (int x = 0; x < T; x++) {
+  int dist = pointUp ? 150 : 138;
+  int w, h;
+  if (side == 0 || side == 2) { w = TW; h = TH; } else { w = TH; h = TW; }
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
       int sx, sy;
       switch (side) {
-        case 0: sx = x;         sy = y;         break;
-        case 1: sx = y;         sy = T - 1 - x; break;
-        case 2: sx = T - 1 - x; sy = T - 1 - y; break;
-        default: sx = T - 1 - y; sy = x;        break;
+        case 0: sx = x;          sy = y;          break;
+        case 1: sx = y;          sy = TH - 1 - x; break;
+        case 2: sx = TW - 1 - x; sy = TH - 1 - y; break;
+        default: sx = TW - 1 - y; sy = x;         break;
       }
-      tileOut[y * T + x] = tileA[sy * T + sx];
+      tileOut[y * w + x] = tileA[sy * TW + sx];
     }
-  int ox = CX - T / 2, oy = CY - T / 2;
+  int ox = CX - w / 2, oy = CY - h / 2;
   if (side == 0) oy += dist; else if (side == 2) oy -= dist;
   else if (side == 1) ox -= dist; else ox += dist;
-  panel->draw16bitBeRGBBitmap(ox, oy, tileOut, T, T);
+  panel->draw16bitBeRGBBitmap(ox, oy, tileOut, w, h);
 }
 
 void enterGalaxy() {
@@ -672,9 +675,9 @@ void setup() {
   cv->begin(GFX_SKIP_OUTPUT_BEGIN);
 
   // galaxy buffers + texture (painted once, ~0.3s)
-  tileA = (uint16_t *)ps_malloc(T * T * 2);
-  tileOut = (uint16_t *)heap_caps_malloc(T * T * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-  if (!tileOut) tileOut = (uint16_t *)ps_malloc(T * T * 2);
+  tileA = (uint16_t *)ps_malloc(TW * TH * 2);
+  tileOut = (uint16_t *)heap_caps_malloc(TW * TH * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+  if (!tileOut) tileOut = (uint16_t *)ps_malloc(TW * TH * 2);
   buildGalaxyTexture();
 
   uint64_t mac = ESP.getEfuseMac();
